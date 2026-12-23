@@ -1,0 +1,31 @@
+name: Signaler un bug
+description: Quelque chose ne marche pas comme prévu
+labels: [bug]
+body:
+  - type: textarea
+    id: probleme
+    attributes:
+      label: Que se passe-t-il ?
+      description: Décris le problème. Une capture d'écran aide beaucoup.
+    validations:
+      required: true
+  - type: textarea
+    id: etapes
+    attributes:
+      label: Étapes pour reproduire
+    validations:
+      required: true
+  - type: input
+    id: version-app
+    attributes:
+      label: Version de Gamarium
+      description: Visible dans Paramètres Windows > Applications installées.
+    validations:
+      required: true
+  - type: input
+    id: version-windows
+    attributes:
+      label: Version de Windows
+      placeholder: Windows 11 24H2
+    validations:
+      required: true

@@ -1,0 +1,55 @@
+<div align="center">
+
+<img src="docs/banniere.png" alt="Gamarium, tous tes jeux PC dans un seul launcher" width="100%">
+
+<br><br>
+
+[![Télécharger](https://img.shields.io/badge/T%C3%A9l%C3%A9charger-A78BFA?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/jstlexium/project-lab/releases/latest/download/ProjectLab-Setup.exe)
+[![Notes de version](https://img.shields.io/badge/Notes_de_version-1F1D24?style=for-the-badge&logo=github&logoColor=white)](https://github.com/jstlexium/project-lab/releases?q=Gamarium&expanded=true)
+[![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/u7thkYxHq4)
+
+</div>
+
+**Gamarium** réunit tes jeux Steam, Epic et Riot, tes jeux d'émulateur et ceux que tu ajoutes à la main dans une seule bibliothèque, chacun avec son affiche.
+
+<img src="docs/bibliotheque.png" alt="La bibliothèque de Gamarium, avec les affiches des jeux" width="100%">
+
+## Fonctions
+
+- **Tout au même endroit** : jeux installés et non installés, favoris, recherche et tri.
+- **Affiches automatiques** : si un jeu n'en a pas, Gamarium la cherche en ligne.
+- **Temps de jeu** compté pour tous les jeux, même ceux d'émulateur, tant que Gamarium est ouvert.
+- **Comptes Steam** : « Jouer avec » un autre compte en un clic, parmi ceux dont Steam garde la connexion.
+- **Émulateurs** : 12 préréglages, et les programmes déjà présents sur ton PC sont détectés.
+- **Manette Xbox et clavier**, plein écran avec <kbd>F11</kbd>.
+- **10 thèmes**, et tu peux créer le tien dans un simple fichier texte.
+
+GOG et EA sont aussi pris en charge, mais pas encore testés avec de vrais jeux : [dis-nous ce que ça donne](https://github.com/jstlexium/gamarium/issues/new/choose).
+
+<img src="docs/jeu.png" alt="La page d'un jeu dans Gamarium" width="100%">
+
+Le thème Noël, avec neige et guirlande :
+
+<img src="docs/noel.png" alt="La bibliothèque de Gamarium avec le thème Noël" width="100%">
+
+## Installation
+
+1. Télécharge le hub [**Project Lab**](https://github.com/jstlexium/project-lab/releases/latest/download/ProjectLab-Setup.exe) (Windows 10 ou 11).
+2. Lance-le. L'installateur n'est pas signé : si SmartScreen le bloque, clique sur **Informations complémentaires**, puis **Exécuter quand même**.
+3. Dans le hub, choisis **Gamarium**, puis **Installer**. Les mises à jour passent aussi par le hub.
+
+Tu préfères sans le hub ? Prends `Gamarium-Setup.exe` dans les [versions de Gamarium](https://github.com/jstlexium/project-lab/releases?q=Gamarium&expanded=true).
+
+## Questions fréquentes
+
+**Gamarium remplace-t-il Steam ou Epic ?** Non. Ils restent nécessaires pour installer et lancer leurs jeux.
+
+**Fournit-il des jeux, des ROM ou des BIOS ?** Non, aucun, et aucun lien vers eux.
+
+**Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB.
+
+## À propos de ce dépôt
+
+Il présente Gamarium et reçoit les bugs et les idées. Le code source n'est pas publié ici.
+
+Gamarium n'est affilié ni à Valve, ni à Epic Games, ni à Riot Games, ni aux émulateurs cités. Les affiches, noms et logos appartiennent à leurs propriétaires.
