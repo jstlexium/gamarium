@@ -1,0 +1,6 @@
+dark = true
+background = "#000000"
+panel = "#0a0a0a"
+card = "#1a1a1a"
+text = "#f0f0f0"
+accent = "#ffffff"

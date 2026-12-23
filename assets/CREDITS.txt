@@ -1,0 +1,14 @@
+Gamarium n'est affilié à aucun de ces projets. Les noms et logos appartiennent à leurs propriétaires et servent seulement à les désigner.
+
+Azahar : GPL, github.com/azahar-emu/azahar
+Cemu : MPL 2.0, github.com/cemu-project/Cemu
+Dolphin : GPL 2 ou plus, github.com/dolphin-emu/dolphin
+melonDS : GPL 3 ou plus, icône de limittox, github.com/melonDS-emu/melonDS
+Mesen : GPL 3, github.com/SourMesen/Mesen2
+mGBA : MPL 2.0, github.com/mgba-emu/mgba
+PCSX2 : GPL 3, github.com/PCSX2/pcsx2
+PPSSPP : GPL 2 ou plus, github.com/hrydgard/ppsspp
+RMG : GPL 3, github.com/Rosalie241/RMG
+Ryujinx : MIT, logo du Ryujinx Project (CC BY-SA 4.0), git.ryujinx.app/ryubing/ryujinx
+Snes9x : licence propre, usage non commercial, github.com/snes9xgit/snes9x
+Discord : marque de Discord Inc., discord.com/branding

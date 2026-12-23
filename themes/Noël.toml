@@ -1,0 +1,8 @@
+dark = true
+background = "#0b1a14"
+panel = "#15231d"
+card = "#23312c"
+text = "#f0f1f1"
+accent = "#e23b45"
+# Neige, guirlande et bonnet.
+noel = true

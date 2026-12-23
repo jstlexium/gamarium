@@ -48,8 +48,20 @@ Tu préfères sans le hub ? Prends `Gamarium-Setup.exe` dans les [versions de Ga
 
 **Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB.
 
-## À propos de ce dépôt
+## Compiler
 
-Il présente Gamarium et reçoit les bugs et les idées. Le code source n'est pas publié ici.
+Il faut [Rust](https://rustup.rs) sur Windows.
 
-Gamarium n'est affilié ni à Valve, ni à Epic Games, ni à Riot Games, ni aux émulateurs cités. Les affiches, noms et logos appartiennent à leurs propriétaires.
+```powershell
+git clone https://github.com/jstlexium/gamarium.git
+cd gamarium
+cargo build --release
+```
+
+L'exe se trouve dans `target/release/gamarium.exe`. Pour lancer les tests : `cargo test`.
+
+## Licence
+
+[MIT](LICENSE) pour le code. Les logos des émulateurs et de Discord gardent leur propre licence, voir [CREDITS.txt](assets/CREDITS.txt). Les affiches de jeux visibles dans `docs` appartiennent à leurs éditeurs.
+
+Gamarium n'est affilié ni à Valve, ni à Epic Games, ni à Riot Games, ni aux émulateurs cités.

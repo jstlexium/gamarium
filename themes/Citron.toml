@@ -1,0 +1,6 @@
+dark = true
+background = "#090a0b"
+panel = "#131415"
+card = "#222323"
+text = "#f0f0f0"
+accent = "#c6f432"

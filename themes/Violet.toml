@@ -1,0 +1,17 @@
+# Copie ce fichier sous un autre nom pour créer ton thème.
+# Couleurs : "#rrggbb", ou "#rrggbbaa" pour une couleur transparente.
+dark = true
+background = "#0c0a14"
+panel = "#16141d"
+card = "#24232c"
+text = "#f0f0f1"
+accent = "#a78bfa"
+rounding = 10
+spacing = 18
+cover_width = 170
+font_size = 14
+# Neige, guirlande et bonnet :
+# noel = true
+# Chemins optionnels, relatifs au dossier des thèmes :
+# font = "MaPolice.ttf"
+# background_image = "fond.jpg"

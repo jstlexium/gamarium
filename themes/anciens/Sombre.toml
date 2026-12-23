@@ -1,0 +1,15 @@
+# Copie ce fichier sous un autre nom pour créer ton thème.
+# Couleurs : "#rrggbb", ou "#rrggbbaa" pour une couleur transparente.
+dark = true
+background = "#13111b"
+panel = "#0c0a14"
+card = "#1e1b29"
+text = "#eceaf4"
+accent = "#a78bfa"
+rounding = 8
+spacing = 18
+cover_width = 170
+font_size = 14
+# Chemins optionnels, relatifs au dossier des thèmes :
+# font = "MaPolice.ttf"
+# background_image = "fond.jpg"

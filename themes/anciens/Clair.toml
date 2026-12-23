@@ -1,0 +1,10 @@
+dark = false
+background = "#f6f5fa"
+panel = "#ffffff"
+card = "#e9e6f2"
+text = "#1c2030"
+accent = "#7c5cff"
+rounding = 8
+spacing = 16
+cover_width = 160
+font_size = 14
