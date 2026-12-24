@@ -1,14 +1,17 @@
 //! Lance un jeu sans montrer son launcher, puis ferme ce launcher si Gamarium l'a ouvert.
 
+use crate::epic;
 use crate::library::{self, Found, Launch};
 use crate::stores;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::mpsc::{Receiver, channel};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,15 +19,23 @@ use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Threading::{
+    GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const POLL: Duration = Duration::from_secs(5);
 /// Laisse au launcher le temps d'envoyer les sauvegardes, et au jeu celui de redémarrer.
 const GRACE: Duration = Duration::from_secs(60);
 /// Une mise à jour peut retarder l'arrivée du jeu. Ensuite, on ne ferme plus rien.
 const START_LIMIT: Duration = Duration::from_secs(30 * 60);
 const STEAM_CLOSE_LIMIT: Duration = Duration::from_secs(40);
+const RIOT_CLOSE_LIMIT: Duration = Duration::from_secs(20);
+/// Un gros jeu met un moment à rendre sa mémoire, même arrêté de force.
+const QUIT_LIMIT: Duration = Duration::from_secs(5);
 /// Un jeu peut se fermer puis se rouvrir en démarrant : la partie n'est pas finie pour autant.
 const RESTART: Duration = Duration::from_secs(15);
 /// Livrés avec certains jeux, mais aussi utilisés par Epic ou par Windows.
@@ -81,6 +92,8 @@ pub enum Event {
     Failed(String),
     Started,
     Played(Duration),
+    /// « Quitter » n'a pas tout arrêté : la partie continue.
+    Stuck,
     Ended,
 }
 
@@ -113,14 +126,16 @@ impl Clock {
 }
 
 /// Lance le jeu et suit la partie. `wake` est appelé avant l'envoi de chaque événement.
-/// `account` : compte Steam à connecter d'abord.
+/// Un envoi dans le canal rendu arrête le jeu de force.
+/// `account` : compte Steam ou Riot à connecter d'abord.
 pub fn play(
     found: &Found,
     account: Option<String>,
     close_launcher: bool,
     wake: impl Fn(&Event) + Send + 'static,
-) -> Receiver<Event> {
+) -> (Receiver<Event>, Sender<()>) {
     let (sender, receiver) = channel();
+    let (quit, asked_to_quit) = channel();
     let found = found.clone();
     thread::spawn(move || {
         let send = |event: Event| {
@@ -130,7 +145,13 @@ pub fn play(
             sent
         };
         // Steam déjà ouvert par le joueur : le changement de compte ne le rend pas à fermer.
-        let switched = account.map_or(Ok(false), |login| switch_steam(&login));
+        let switched = account.map_or(Ok(false), |login| {
+            if found.id.starts_with("riot:") {
+                switch_riot(&login)
+            } else {
+                switch_steam(&login)
+            }
+        });
         let before = processes();
         let opened = switched.and_then(|reopened| open(&found, close_launcher && !reopened));
         if let Err(e) = opened {
@@ -141,12 +162,18 @@ pub fn play(
             return;
         }
         let Some(before) = before else { return };
-        let names = match &found.launch {
+        let (names, root) = match &found.launch {
             // Le dossier d'une ROM ne contient pas l'émulateur.
             Launch::Exe { path, .. } if found.id.starts_with("rom:") => {
-                HashSet::from([file_name(path)])
+                (HashSet::from([file_name(path)]), path)
             }
-            _ => programs(&found.install_dir),
+            _ => (programs(&found.install_dir), &found.install_dir),
+        };
+        // Un programme déjà ouvert avant « Jouer » n'est pas cette partie.
+        let game = || {
+            let mut running = processes()?;
+            running.retain(|id, name| names.contains(name) && !before.contains_key(id));
+            Some(running.into_keys().collect::<Vec<_>>())
         };
         let now = Instant::now();
         let mut clock = Clock {
@@ -155,37 +182,121 @@ pub fn play(
             seen: None,
         };
         loop {
-            thread::sleep(POLL);
-            let Some(running) = processes() else { continue };
-            // Un programme déjà ouvert avant « Jouer » n'est pas cette partie.
-            let game = running
-                .iter()
-                .any(|(id, name)| names.contains(name) && !before.contains_key(id));
-            let Some(event) = clock.next(game, Instant::now()) else {
-                continue;
+            let event = match asked_to_quit.recv_timeout(POLL) {
+                Ok(()) if quit_game(game, root) => Some(Event::Ended),
+                Ok(()) => Some(Event::Stuck),
+                Err(RecvTimeoutError::Timeout) => {
+                    game().and_then(|ids| clock.next(!ids.is_empty(), Instant::now()))
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
             };
+            let Some(event) = event else { continue };
             let ended = event == Event::Ended;
-            if !send(event) || ended {
+            let sent = send(event);
+            if ended && let Some(app) = epic_app(&found.launch) {
+                epic::send_saves(app);
+            }
+            if !sent || ended {
                 return;
             }
         }
     });
-    receiver
+    (receiver, quit)
+}
+
+/// Arrête le jeu de force. Rend faux s'il en reste un programme après `QUIT_LIMIT`.
+fn quit_game(game: impl Fn() -> Option<Vec<u32>>, root: &Path) -> bool {
+    let root = fs::canonicalize(root).unwrap_or(root.into());
+    let asked = Instant::now();
+    while asked.elapsed() < QUIT_LIMIT {
+        if game().is_some_and(|ids| ids.into_iter().filter(|id| stop(*id, &root)).count() == 0) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Arrête un programme. Rend faux, sans y toucher, s'il est ailleurs que dans `root` :
+/// un nom comme « launcher.exe » sert à plusieurs jeux.
+fn stop(id: u32, root: &Path) -> bool {
+    // Un chemin caché par l'anti-triche ne prouve rien : le nom suffit alors.
+    if program_path(id).is_some_and(|path| !path.starts_with(root)) {
+        return false;
+    }
+    // SAFETY: un numéro disparu donne un accès nul, et l'accès obtenu est fermé une seule fois.
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, id);
+        if !process.is_null() {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
+        }
+    }
+    true
+}
+
+pub fn program_path(id: u32) -> Option<PathBuf> {
+    let mut path = [0; 1024];
+    let mut len = path.len() as u32;
+    // SAFETY: `len` porte la taille du tampon, et l'accès est fermé une seule fois.
+    let read = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let read = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        read
+    };
+    let path = (read != 0).then(|| OsString::from_wide(&path[..len as usize]))?;
+    fs::canonicalize(path).ok()
+}
+
+/// Programme Steam en cours : son numéro et les octets lus, écrits et reçus depuis son ouverture.
+/// Windows range le réseau dans « autres » : c'est un ordre de grandeur.
+pub fn steam_io(name: &str) -> Option<(u32, [u64; 3])> {
+    let (id, _) = processes()?.into_iter().find(|(_, n)| n == name)?;
+    // SAFETY: `io` ne contient que des nombres, et l'accès est fermé une seule fois.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let mut io: IO_COUNTERS = std::mem::zeroed();
+        let read = GetProcessIoCounters(process, &mut io);
+        CloseHandle(process);
+        let bytes = [
+            io.ReadTransferCount,
+            io.WriteTransferCount,
+            io.OtherTransferCount,
+        ];
+        (read != 0).then_some((id, bytes))
+    }
 }
 
 /// Ferme Steam s'il est ouvert, puis choisit le compte de sa prochaine ouverture.
 /// Rend vrai si Steam était ouvert.
 fn switch_steam(login: &str) -> Result<bool, String> {
+    let open = running().is_some_and(|names| names.contains("steam.exe"));
+    if open && downloading("Steam") {
+        return Err("Steam télécharge : attends la fin avant de changer de compte.".into());
+    }
+    let was_open = close_steam("changer de compte")?;
+    stores::set_steam_account(login)?;
+    Ok(was_open)
+}
+
+/// Ferme Steam s'il est ouvert, et attend sa fin. Rend vrai s'il l'était.
+pub fn close_steam(why: &str) -> Result<bool, String> {
     let exe = stores::launcher_exe("Steam").ok_or("Steam est introuvable.")?;
     let name = file_name(&exe);
     let open = || running().is_none_or(|names| names.contains(&name));
     let was_open = open();
     if was_open {
         if steam_game_running() {
-            return Err("Un jeu Steam est ouvert : ferme-le avant de changer de compte.".into());
-        }
-        if downloading("Steam") {
-            return Err("Steam télécharge : attends la fin avant de changer de compte.".into());
+            return Err(format!(
+                "Un jeu Steam est ouvert : ferme-le avant de {why}."
+            ));
         }
         close("Steam", &exe, &name, false).map_err(|e| format!("Fermeture de Steam : {e}"))?;
         let asked = Instant::now();
@@ -196,11 +307,111 @@ fn switch_steam(login: &str) -> Result<bool, String> {
             thread::sleep(Duration::from_millis(300));
         }
     }
-    stores::set_steam_account(login)?;
     Ok(was_open)
 }
 
+/// Ferme le client Riot s'il est ouvert, puis change la connexion qu'il trouvera à son retour.
+/// `login` vide : il demandera la connexion d'un nouveau compte.
+fn switch_riot(login: &str) -> Result<bool, String> {
+    let dir = stores::riot_dir().ok_or("Le client Riot est introuvable.")?;
+    let names = running().ok_or("Windows ne donne pas la liste des programmes ouverts.")?;
+    let mut games = stores::riot().into_iter().flatten();
+    if games.any(|game| !names.is_disjoint(&programs(&game.install_dir))) {
+        return Err("Un jeu Riot est ouvert : ferme-le avant de changer de compte.".into());
+    }
+    let was_open = close_riot(&dir)?;
+    stores::set_riot_account(&dir, login)?;
+    Ok(was_open)
+}
+
+/// Ferme le client Riot s'il est ouvert, et attend sa fin. Rend vrai s'il l'était.
+pub fn close_riot(dir: &Path) -> Result<bool, String> {
+    let was_open = riot_open();
+    if was_open {
+        // Jamais forcé : Riot n'enregistre ses derniers jetons qu'en se fermant normalement.
+        let manual = "Quitte le client Riot (icône près de l'horloge), puis réessaie.";
+        quit_riot(dir).ok_or(manual)?;
+        let asked = Instant::now();
+        while riot_open() {
+            if asked.elapsed() > RIOT_CLOSE_LIMIT {
+                return Err(manual.into());
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    Ok(was_open)
+}
+
+/// Dans le doute, le client est considéré ouvert.
+pub fn riot_open() -> bool {
+    running().is_none_or(|names| {
+        let mut names = names.iter();
+        names.any(|n| n.starts_with("riotclient") || n.starts_with("riot client"))
+    })
+}
+
+/// Demande par l'adresse locale du client, la seule qui le ferme sans le couper.
+fn quit_riot(dir: &Path) -> Option<()> {
+    // Le client peut couper la connexion en se fermant : seule sa fermeture compte.
+    riot_request(dir, "POST", "/process-control/v1/process/quit", "").map(drop)
+}
+
+/// Demande au client Riot ouvert. Rend le code HTTP (0 : pas de réponse) et le texte reçu.
+/// `body` : du JSON, ou rien.
+pub fn riot_request(dir: &Path, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
+    let lock = fs::read_to_string(dir.join("Riot Client\\Config\\lockfile")).ok()?;
+    let config = riot_config(&lock, method, path, body)?;
+    // Le mot de passe local passe par l'entrée : une ligne de commande est visible de tous.
+    let mut curl = Command::new("curl.exe")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    curl.stdin.take()?.write_all(config.as_bytes()).ok()?;
+    let output = curl.wait_with_output().ok()?;
+    let output = String::from_utf8_lossy(&output.stdout);
+    let (text, code) = output.rsplit_once('\n')?;
+    Some((code.trim().parse().ok()?, text.into()))
+}
+
+/// Fichier « nom:processus:port:mot de passe:https ».
+fn riot_config(lock: &str, method: &str, path: &str, body: &str) -> Option<String> {
+    let parts: Vec<&str> = lock.trim().split(':').collect();
+    let [_, _, port, password, _] = parts[..] else {
+        return None;
+    };
+    let port: u16 = port.parse().ok()?;
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+    // `insecure` : le client signe lui-même son certificat, et l'adresse ne sort pas de ce PC.
+    password.bytes().all(safe).then(|| {
+        let mut config = format!(
+            "url = \"https://127.0.0.1:{port}{path}\"\nuser = \"riot:{password}\"\n\
+             request = {method}\ninsecure\nsilent\nmax-time = 8\nwrite-out = \"\\n%{{http_code}}\"\n"
+        );
+        if !body.is_empty() {
+            let body = body.replace('\\', "\\\\").replace('"', "\\\"");
+            config += "header = \"Content-Type: application/json\"\n";
+            config += &format!("data = \"{body}\"\n");
+        }
+        config
+    })
+}
+
+/// Jeu Epic que Gamarium lance lui-même.
+fn epic_app(launch: &Launch) -> Option<&str> {
+    match launch {
+        Launch::Uri(uri) => uri.strip_prefix(epic::PREFIX),
+        Launch::Exe { .. } => None,
+    }
+}
+
 fn open(found: &Found, close_launcher: bool) -> Result<(), String> {
+    if let Some(app) = epic_app(&found.launch) {
+        return epic::launch(app);
+    }
     let store = match found.id.split(':').next() {
         Some("steam") => "Steam",
         Some("epic") => "Epic",
@@ -347,7 +558,6 @@ fn saves_sent(log: &str) -> bool {
 /// Demande au launcher de se fermer. `force` l'arrête : seulement si aucune sauvegarde n'est
 /// en cours, et jamais pour Steam.
 fn close(store: &str, exe: &Path, name: &str, force: bool) -> io::Result<()> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if store == "Steam" {
         Command::new(exe).arg("-shutdown").spawn()?;
     } else {
@@ -415,6 +625,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn riot_lockfile() {
+        let config = |lock: &str| riot_config(lock, "PUT", "/a", r#"{"b":1}"#);
+        let good = config("Riot Client:12:5000:aB-_9:https").unwrap();
+        assert!(good.contains("https://127.0.0.1:5000/a\"") && good.contains("\"riot:aB-_9\""));
+        assert!(good.contains(r#"data = "{\"b\":1}""#));
+        assert!(config("Riot Client:12:5000:a\"b:https").is_none());
+        assert!(config("vide").is_none());
+    }
+
+    #[test]
     fn closes_only_after_the_game() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
@@ -463,6 +683,28 @@ mod tests {
         assert_eq!(c.next(false, at(3640)), Some(Event::Ended));
 
         assert_eq!(clock().next(false, at(1800)), Some(Event::Ended));
+    }
+
+    #[test]
+    fn quits_only_the_programs_of_the_game() {
+        let dir = library::test_dir("quit");
+        let exe = dir.join("launcher.exe");
+        fs::copy("C:\\Windows\\System32\\ping.exe", &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let game = || Some(processes()?.into_keys().filter(|i| *i == id).collect());
+
+        let other = library::test_dir("quit-other");
+        assert!(quit_game(game, &other));
+        assert!(child.try_wait().unwrap().is_none());
+
+        assert!(quit_game(game, &dir));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
     }
 
     #[test]

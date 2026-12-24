@@ -1,4 +1,5 @@
 use crate::library::{Found, Launch, Scan};
+use crate::{epic, gog, riot};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -26,21 +27,12 @@ pub const STORES: [&str; 5] = ["Steam", "Epic", "GOG", "EA", "Riot"];
 
 /// `images` : dossier où garder les affiches téléchargées.
 pub fn scan_all(images: &Path) -> Vec<Scan> {
-    let steam_root = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(STEAM_KEY)
-        .and_then(|k| k.get_value::<String, _>("SteamPath"));
-    let program_data = std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into());
-    let epic = Path::new(&program_data).join("Epic\\EpicGamesLauncher\\Data");
-
     let results = [
-        steam_root.map_or_else(
-            |_| Default::default(),
-            |root| steam(Path::new(&root.replace('/', "\\")), images),
-        ),
-        epic_games(&epic, images),
-        (gog(), Vec::new()),
+        steam_root().map_or_else(Default::default, |root| steam(&root, images)),
+        epic_games(&epic_data(), images),
+        gog_games(images),
         (ea(), Vec::new()),
-        (riot(), Vec::new()),
+        (riot(), riot_owned(images)),
     ];
     STORES
         .into_iter()
@@ -184,9 +176,39 @@ fn steam(root: &Path, images: &Path) -> (Results, Vec<Found>) {
     (results, owned)
 }
 
-fn steam_installed(root: &Path) -> Results {
-    let mut libraries = vec![root.to_path_buf()];
-    let mut results = Vec::new();
+fn steam_root() -> Option<PathBuf> {
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(STEAM_KEY);
+    let root: String = key.ok()?.get_value("SteamPath").ok()?;
+    Some(root.replace('/', "\\").into())
+}
+
+/// Dossiers où Steam range ses jeux, le sien d'abord.
+pub fn steam_libraries() -> Vec<PathBuf> {
+    steam_root().map_or(Vec::new(), |root| libraries(&root, &mut Vec::new()))
+}
+
+/// Valeur d'une fiche de jeu Steam.
+pub fn steam_field(manifest: &str, key: &str) -> Option<String> {
+    let manifest = parse_vdf(manifest)?;
+    manifest.get("AppState")?.text(key).map(String::from)
+}
+
+/// Nom d'un jeu possédé, et dossier que Steam lui donne.
+pub fn steam_install_dir(app: &str) -> Option<(String, String)> {
+    let wanted = HashSet::from([app.parse().ok()?]);
+    let shards = files(&steam_root()?.join("appcache\\appinfo")).ok()?;
+    shards.into_iter().find_map(|shard| {
+        let (_, info) = parse_appinfo(&fs::read(shard).ok()?, &wanted)?.pop()?;
+        let info = info.get("appinfo")?;
+        let dir = info.get("config")?.text("installdir")?;
+        // Un seul nom de dossier, jamais un chemin.
+        let safe = Path::new(dir).file_name() == Some(OsStr::new(dir));
+        safe.then_some((info.get("common")?.text("name")?.into(), dir.into()))
+    })
+}
+
+fn libraries(root: &Path, results: &mut Results) -> Vec<PathBuf> {
+    let mut libraries = Vec::new();
     let list = root.join("steamapps\\libraryfolders.vdf");
     if list.is_file() {
         match read(&list).map(|t| parse_vdf(&t)) {
@@ -205,11 +227,16 @@ fn steam_installed(root: &Path) -> Results {
         }
     }
 
-    // La racine figure aussi dans la liste, écrite autrement ("c:/" et "C:\\").
+    // La racine figure aussi dans la liste, mieux écrite : le registre met tout en minuscules.
+    libraries.push(root.to_path_buf());
     let mut seen = HashSet::new();
     libraries.retain(|l| seen.insert(l.to_string_lossy().replace('/', "\\").to_lowercase()));
+    libraries
+}
 
-    for library in libraries {
+fn steam_installed(root: &Path) -> Results {
+    let mut results = Vec::new();
+    for library in libraries(root, &mut results) {
         let apps = library.join("steamapps");
         match files(&apps) {
             Err(e) => results.push(Err(e)),
@@ -279,15 +306,23 @@ fn steam_found(root: &Path, id: &str, name: &str) -> Found {
     }
 }
 
-/// Compte Steam dont ce PC garde la connexion.
+/// Compte dont ce PC garde la connexion.
 pub struct Account {
+    /// Début des identifiants de ses jeux : « steam: » ou « riot: ».
+    pub games: &'static str,
     pub login: String,
     pub name: String,
-    /// Celui que Steam ouvre tout seul.
+    /// Celui que le launcher ouvre tout seul.
     pub current: bool,
 }
 
-pub fn steam_accounts() -> Vec<Account> {
+pub fn accounts() -> Vec<Account> {
+    let mut accounts = steam_accounts();
+    accounts.extend(riot_dir().map_or(Vec::new(), |dir| riot_accounts(&dir)));
+    accounts
+}
+
+fn steam_accounts() -> Vec<Account> {
     let read = || {
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(STEAM_KEY)
@@ -295,13 +330,13 @@ pub fn steam_accounts() -> Vec<Account> {
         let root: String = key.get_value("SteamPath").ok()?;
         let current: String = key.get_value("AutoLoginUser").unwrap_or_default();
         let users = fs::read_to_string(Path::new(&root).join(LOGIN_USERS)).ok()?;
-        accounts(&users, &current)
+        saved_accounts(&users, &current)
     };
     read().unwrap_or_default()
 }
 
 /// Un compte sans connexion gardée demanderait son mot de passe : il n'est pas proposé.
-fn accounts(users: &str, current: &str) -> Option<Vec<Account>> {
+fn saved_accounts(users: &str, current: &str) -> Option<Vec<Account>> {
     let users = parse_vdf(users)?;
     let Vdf::Map(users) = users.get("users")? else {
         return None;
@@ -309,6 +344,7 @@ fn accounts(users: &str, current: &str) -> Option<Vec<Account>> {
     let account = |(_, user): &(String, Vdf)| {
         let login = user.text("AccountName")?;
         (user.text("RememberPassword") == Some("1")).then(|| Account {
+            games: "steam:",
             login: login.into(),
             name: user.text("PersonaName").unwrap_or(login).into(),
             current: login.eq_ignore_ascii_case(current),
@@ -543,9 +579,18 @@ fn steam_images(cache: &Path) -> Vec<PathBuf> {
 
 // ---------------------------------------------------------------- Epic
 
+fn epic_data() -> PathBuf {
+    let program_data = std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into());
+    Path::new(&program_data).join("Epic\\EpicGamesLauncher\\Data")
+}
+
 fn epic_games(data: &Path, images: &Path) -> (Results, Vec<Found>) {
-    let catalog = epic_catalog(&data.join("Catalog\\catcache.bin"));
-    let installed = match files(&data.join("Manifests")) {
+    let mut catalog = epic_catalog(&data.join("Catalog\\catcache.bin"));
+    match &mut catalog {
+        Value::Array(entries) => entries.extend(epic::catalog()),
+        _ => catalog = epic::catalog().into(),
+    }
+    let by_epic = match files(&data.join("Manifests")) {
         Err(e) => vec![Err(e)],
         Ok(paths) => paths
             .iter()
@@ -556,13 +601,64 @@ fn epic_games(data: &Path, images: &Path) -> (Results, Vec<Found>) {
             })
             .collect(),
     };
-    let owned = catalog
+    let owned: Vec<Found> = catalog
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|entry| epic_owned(entry, &catalog, images))
         .collect();
+    // Un jeu connu des deux est lancé par Gamarium : le premier de la liste l'emporte.
+    let mut installed = epic_direct(&epic::installed(), &owned);
+    installed.extend(by_epic);
     (installed, owned)
+}
+
+/// Jeux que Gamarium installe et lance lui-même.
+fn epic_direct(games: &[Value], owned: &[Found]) -> Results {
+    let game = |g: &Value| {
+        let (app, dir) = (g["app_name"].as_str()?, g["install_path"].as_str()?);
+        let dir = PathBuf::from(dir.replace('/', "\\"));
+        let id = format!("epic:{app}");
+        let known = owned.iter().find(|o| o.id == id);
+        let icon = g["executable"].as_str().map(|exe| dir.join(exe));
+        dir.is_dir().then(|| Found {
+            name: known
+                .map_or(g["title"].as_str().unwrap_or(app), |k| &k.name)
+                .into(),
+            launch: Launch::Uri(format!("{}{app}", epic::PREFIX)),
+            cover: known.and_then(|k| k.cover.clone()),
+            hero: known.and_then(|k| k.hero.clone()),
+            install_dir: dir,
+            id,
+            icon,
+            playtime: None,
+            store_played: None,
+        })
+    };
+    games.iter().filter_map(game).map(Ok).collect()
+}
+
+/// Fiches d'installation du launcher Epic pour ce jeu et ses extensions.
+fn epic_manifests(data: &Path, app: &str) -> Vec<PathBuf> {
+    let mut paths = files(&data.join("Manifests")).unwrap_or_default();
+    paths.retain(|p| {
+        let manifest = read(p).ok().filter(|_| has_extension(p, "item"));
+        let manifest = manifest.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        manifest.is_some_and(|m| m["AppName"] == app || m["MainGameAppName"] == app)
+    });
+    paths
+}
+
+/// Le launcher Epic a installé ce jeu lui-même.
+pub fn epic_knows(app: &str) -> bool {
+    !epic_manifests(&epic_data(), app).is_empty()
+}
+
+/// Jeu désinstallé : sans cela, le launcher Epic le croirait encore là.
+pub fn forget_epic(app: &str) {
+    for path in epic_manifests(&epic_data(), app) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Jeu du catalogue local, hors extensions. S'il est installé, son manifeste passe avant.
@@ -618,8 +714,8 @@ fn base64(text: &[u8]) -> Option<Vec<u8>> {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
             _ => return None,
         };
         buffer = buffer << 6 | u32::from(value);
@@ -739,7 +835,62 @@ fn registry_views(path: &str) -> impl Iterator<Item = RegKey> {
         })
 }
 
-fn gog() -> Results {
+/// Installés, puis possédés si le joueur a connecté son compte.
+fn gog_games(images: &Path) -> (Results, Vec<Found>) {
+    let catalog = gog::catalog();
+    let owned = catalog
+        .iter()
+        .filter_map(|(id, v)| gog_owned(id, v, images));
+    let owned: Vec<Found> = owned.collect();
+    // Un jeu connu des deux est géré par Gamarium : le premier de la liste l'emporte.
+    let direct = gog::installed().into_iter().filter_map(|(id, game)| {
+        let info = game.dir.join(format!("goggame-{id}.info"));
+        read(&info)
+            .and_then(|t| gog_game(&t, &id, &game.dir))
+            .transpose()
+    });
+    let mut results: Results = direct.chain(gog_installed()).collect();
+    for game in results.iter_mut().flatten() {
+        if let Some(known) = owned.iter().find(|o| o.id == game.id) {
+            (game.cover, game.hero) = (known.cover.clone(), known.hero.clone());
+        }
+    }
+    (results, owned)
+}
+
+/// Jeu possédé, d'après sa fiche publique chez GOG.
+fn gog_owned(id: &str, card: &Value, images: &Path) -> Option<Found> {
+    let game = &card["game"];
+    let mut systems = card["supported_operating_systems"].as_array()?.iter();
+    let on_windows = systems.any(|s| s["slug"] == "windows");
+    if card["type"] != "game" || !on_windows || game["visible_in_library"] == false {
+        return None;
+    }
+    let image = |kind: &str| {
+        let url = game[kind]["url_format"].as_str()?;
+        let url = url.replace("{formatter}", "").replace("{ext}", "jpg");
+        let path = images.join(format!("gog_{id}_{kind}"));
+        let there = path.is_file()
+            || url.starts_with("https://images.gog.com/") && download(&url, &path).is_ok();
+        there.then_some(path)
+    };
+    let cover = image("vertical_cover");
+    let title = [&card["title"]["*"], &game["title"]["*"]];
+    Some(Found {
+        id: format!("gog:{id}"),
+        name: title.into_iter().find_map(Value::as_str)?.into(),
+        install_dir: PathBuf::new(),
+        launch: Launch::Uri(format!("goggalaxy://openGameView/{id}")),
+        icon: cover.clone(),
+        cover,
+        hero: image("background"),
+        playtime: None,
+        store_played: None,
+    })
+}
+
+/// Jeux installés par GOG Galaxy ou par un installateur du site.
+fn gog_installed() -> Results {
     let mut results = Vec::new();
     for root in registry_views("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall") {
         for name in root.enum_keys().flatten() {
@@ -904,14 +1055,75 @@ fn ea_game(xml: &str, dir: &Path) -> Result<Found, String> {
 
 // ---------------------------------------------------------------- Riot
 
-fn riot() -> Results {
-    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall")
-    else {
+/// Jeux Riot pour Windows, tous gratuits : produit et nom.
+const RIOT_GAMES: [(&str, &str); 5] = [
+    ("bacon", "Legends of Runeterra"),
+    ("league_of_legends", "League of Legends"),
+    ("lion", "2XKO"),
+    ("teamfighttactics", "Teamfight Tactics"),
+    ("valorant", "VALORANT"),
+];
+
+const LION_COVER: &str = "https://www.riotgames.com/darkroom/900/c46cd7ad22e65b8bf49801f4c5881cd4:58a3417e4e2088f32e037499ebc230b7/2xko-homepage-productcard-2.png";
+const LION_HERO: &str = "https://lion.secure.dyn.riotcdn.net/channels/public/rccontent/theme/product_details_background.jpg";
+
+/// Dossier des jeux Riot : celui qui contient déjà le client.
+pub fn riot_root() -> Option<PathBuf> {
+    Some(launcher_exe("Riot")?.parent()?.parent()?.into())
+}
+
+/// Jeux proposés à l'installation, si le client Riot est là.
+fn riot_owned(images: &Path) -> Vec<Found> {
+    let Some(client) = launcher_exe("Riot") else {
         return Vec::new();
+    };
+    // Introuvable par son nom, l'affiche de 2XKO est prise sur le site de Riot.
+    let image = |url: &str, file: &str| {
+        let path = images.join(file);
+        (path.is_file() || download(url, &path).is_ok()).then_some(path)
+    };
+    let game = |(product, name): (&str, &str)| Found {
+        id: format!("riot:{product}.live"),
+        name: name.into(),
+        install_dir: PathBuf::new(),
+        cover: (product == "lion")
+            .then(|| image(LION_COVER, "riot_2xko_affiche"))
+            .flatten(),
+        hero: (product == "lion")
+            .then(|| image(LION_HERO, "riot_2xko_bandeau"))
+            .flatten(),
+        icon: None,
+        playtime: None,
+        store_played: None,
+        launch: Launch::Exe {
+            dir: client.parent().unwrap_or(&client).into(),
+            path: client.clone(),
+            args: format!("--launch-product={product} --launch-patchline=live"),
+        },
+    };
+    RIOT_GAMES.into_iter().map(game).collect()
+}
+
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+
+/// Installation effacée : sans cela, Windows proposerait encore de désinstaller le jeu.
+pub fn forget_riot(id: &str) {
+    let key = format!("{UNINSTALL_KEY}\\Riot Game {id}");
+    let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey(key);
+}
+
+pub fn riot() -> Results {
+    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(UNINSTALL_KEY) else {
+        return Vec::new();
+    };
+    // Riot écrit la clé dès le début de l'installation.
+    let finished = |name: &str| {
+        let id = name.strip_prefix("Riot Game ");
+        id.is_none_or(|id| riot::unfinished(id).is_none())
     };
     root.enum_keys()
         .flatten()
+        .filter(|name| finished(name))
         .filter_map(|name| {
             let key = root.open_subkey(&name).ok()?;
             riot_game(&name, |v| key.get_value(v).unwrap_or_default())
@@ -947,6 +1159,137 @@ fn riot_game(key: &str, value: impl Fn(&str) -> String) -> Option<Found> {
             args: format!("--launch-product={product} --launch-patchline={patchline}"),
         },
     })
+}
+
+const RIOT_SETTINGS: &str = "RiotGamesPrivateSettings.yaml";
+const RIOT_DATA: &str = "Riot Client\\Data";
+/// Comptes mis de côté. À côté des fichiers de Riot, et pas dans les données de Gamarium : ils
+/// valent une connexion, donc jamais dans un dossier que le joueur pourrait partager.
+const RIOT_SAVED: &str = "Gamarium";
+
+pub fn riot_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Riot Games");
+    dir.join(RIOT_DATA).is_dir().then_some(dir)
+}
+
+/// Le compte ouvert, puis ceux mis de côté.
+fn riot_accounts(dir: &Path) -> Vec<Account> {
+    let read = |data: &Path, current: bool| {
+        let text = fs::read_to_string(data.join(RIOT_SETTINGS)).ok()?;
+        let (login, name) = riot_account(&text)?;
+        Some(Account {
+            games: "riot:",
+            login,
+            name,
+            current,
+        })
+    };
+    let mut accounts: Vec<Account> = read(&dir.join(RIOT_DATA), true).into_iter().collect();
+    for saved in fs::read_dir(dir.join(RIOT_SAVED))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let account = read(&saved.path(), false);
+        // Reconnecté à la main dans Riot : la copie est périmée.
+        accounts.extend(account.filter(|a| accounts.iter().all(|b| a.login != b.login)));
+    }
+    accounts
+}
+
+/// Identifiant et pseudo du compte, lus dans le jeton d'identité (JWT).
+fn riot_account(settings: &str) -> Option<(String, String)> {
+    let mut lines = settings.lines().map(str::trim);
+    let token = lines.find_map(|line| line.strip_prefix("id_token:"))?;
+    let payload = token.trim().trim_matches('"').split('.').nth(1)?;
+    let payload: Value = serde_json::from_slice(&base64(payload.as_bytes())?).ok()?;
+    let id = payload.get("sub")?.as_str()?;
+    // Sert de nom de dossier.
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let name = payload.pointer("/acct/game_name").and_then(Value::as_str);
+    let name = name.filter(|n| !n.is_empty()).unwrap_or("compte Riot");
+    Some((id.into(), name.into()))
+}
+
+/// Met de côté la connexion ouverte et remet celle de `login`. Le client Riot doit être fermé.
+/// `login` vide : aucune connexion remise, Riot montrera sa page de connexion.
+/// Chaque connexion est déplacée, jamais copiée : Riot renouvelle ses jetons, une copie périmerait.
+pub fn set_riot_account(dir: &Path, login: &str) -> Result<(), String> {
+    let error = |e: io::Error| format!("Changement de compte Riot : {e}");
+    let (live, saved) = (dir.join(RIOT_DATA), dir.join(RIOT_SAVED));
+    let target = saved.join(login);
+    if !login.is_empty() && !target.join(RIOT_SETTINGS).is_file() {
+        return Err("Ce compte Riot n'est plus enregistré.".into());
+    }
+    let settings = live.join(RIOT_SETTINGS);
+    let text = match fs::read_to_string(&settings) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        text => text.map_err(error)?,
+    };
+    let mine = match riot_account(&text) {
+        Some((id, _)) if id == login => return Ok(()),
+        Some((id, _)) => Some(saved.join(id)),
+        // Une connexion illisible serait perdue.
+        None if text.contains("refresh_token:") => {
+            return Err("Changement de compte Riot : compte ouvert non reconnu.".into());
+        }
+        None => None,
+    };
+    if let Some(mine) = &mine {
+        if mine.is_dir() {
+            fs::remove_dir_all(mine).map_err(error)?;
+        }
+        if let Err(e) = move_riot(&live, mine) {
+            let _ = move_riot(mine, &live);
+            return Err(error(e));
+        }
+    }
+    let opened = if login.is_empty() {
+        // Sans l'identifiant de l'appareil, Riot redemanderait un code par e-mail.
+        fs::write(&settings, yaml_section(&text, "rso-authenticator"))
+    } else {
+        move_riot(&target, &live).and_then(|()| fs::remove_dir_all(&target))
+    };
+    opened.map_err(|e| {
+        if !login.is_empty() {
+            let _ = move_riot(&live, &target);
+        }
+        if let Some(mine) = &mine {
+            let _ = move_riot(mine, &live);
+        }
+        error(e)
+    })
+}
+
+/// Un élément absent de `from` ne touche pas à celui de `to`.
+fn move_riot(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for name in [RIOT_SETTINGS, "Sessions"] {
+        let (from, to) = (from.join(name), to.join(name));
+        if !from.exists() {
+            continue;
+        }
+        if to.is_dir() {
+            fs::remove_dir_all(&to)?;
+        }
+        fs::rename(from, to)?;
+    }
+    Ok(())
+}
+
+/// Une section de premier niveau, avec son titre.
+fn yaml_section(text: &str, name: &str) -> String {
+    let mut inside = false;
+    text.split_inclusive('\n')
+        .filter(|line| {
+            if !line.starts_with([' ', '\r', '\n']) {
+                inside = line.trim_end() == format!("{name}:");
+            }
+            inside
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1111,6 +1454,35 @@ mod tests {
     }
 
     #[test]
+    fn epic_games_without_launcher() {
+        let dir = test_dir("epic_direct");
+        let game = |app: &str, path: &Path| serde_json::json!({ "app_name": app, "title": "Titre", "install_path": path, "executable": "a.exe" });
+        let games = [game("Sugar", &dir), game("Parti", &dir.join("absent"))];
+        let found = epic_direct(&games, &[]);
+        let [Ok(found)] = &found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            (found.id.as_str(), found.name.as_str()),
+            ("epic:Sugar", "Titre")
+        );
+        assert_eq!(found.launch, Launch::Uri("legendary:Sugar".into()));
+
+        let manifests = dir.join("Manifests");
+        fs::create_dir_all(&manifests).unwrap();
+        for (file, app, main) in [
+            ("1.item", "Sugar", "Sugar"),
+            ("2.item", "Dlc", "Sugar"),
+            ("3.item", "Autre", "Autre"),
+        ] {
+            let text = serde_json::json!({ "AppName": app, "MainGameAppName": main });
+            fs::write(manifests.join(file), text.to_string()).unwrap();
+        }
+        assert_eq!(epic_manifests(&dir, "Sugar").len(), 2);
+        assert!(epic_manifests(&dir, "Rien").is_empty());
+    }
+
+    #[test]
     fn epic_keeps_games_only() {
         let dir = std::env::temp_dir();
         let images = test_dir("epic");
@@ -1161,6 +1533,28 @@ mod tests {
     }
 
     #[test]
+    fn gog_owned_games() {
+        OFFLINE.set(true);
+        let images = crate::library::test_dir("gog_owned");
+        std::fs::write(images.join("gog_1_vertical_cover"), "").unwrap();
+        let mut card = serde_json::json!({
+            "type": "game",
+            "title": { "*": "Un jeu" },
+            "supported_operating_systems": [{ "slug": "windows" }],
+            "game": {
+                "visible_in_library": true,
+                "vertical_cover": { "url_format": "https://images.gog.com/a{formatter}.{ext}" },
+                "background": { "url_format": "https://ailleurs.example/a{formatter}.{ext}" },
+            },
+        });
+        let game = gog_owned("1", &card, &images).unwrap();
+        assert_eq!((game.id.as_str(), game.name.as_str()), ("gog:1", "Un jeu"));
+        assert!(game.cover.is_some() && game.hero.is_none());
+        card["supported_operating_systems"][0]["slug"] = "osx".into();
+        assert!(gog_owned("1", &card, &images).is_none());
+    }
+
+    #[test]
     fn gog_primary_task_and_dlc() {
         let json = r#"{"gameId":"1","rootGameId":"1","name":"Jeu","playTasks":[
             {"type":"FileTask","path":"outil.exe"},
@@ -1183,6 +1577,58 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    /// Faux fichier de connexion Riot. « {"sub":"a-1","acct":{"game_name":"Un"}} » pour « a-1 ».
+    fn riot_settings(payload: &str) -> String {
+        format!(
+            "psl:\n    authorization:\n        riot-client:\n            id_token: \"e30.{payload}.x\"\n            refresh_token: \"r-{payload}\"\nrso-authenticator:\n    tdid:\n        value: \"appareil\"\n"
+        )
+    }
+    const RIOT_A: &str = "eyJzdWIiOiJhLTEiLCJhY2N0Ijp7ImdhbWVfbmFtZSI6IlVuIn19";
+    const RIOT_B: &str = "eyJzdWIiOiJiLTIiLCJhY2N0Ijp7ImdhbWVfbmFtZSI6IkRldXgifX0";
+
+    #[test]
+    fn riot_accounts_are_swapped() {
+        let dir = test_dir("riot");
+        let live = dir.join(RIOT_DATA);
+        fs::create_dir_all(live.join("Sessions\\un")).unwrap();
+        fs::write(live.join(RIOT_SETTINGS), riot_settings(RIOT_A)).unwrap();
+        let list = || {
+            let accounts = riot_accounts(&dir).into_iter();
+            accounts.map(|a| (a.name, a.current)).collect::<Vec<_>>()
+        };
+        assert_eq!(list(), [("Un".to_string(), true)]);
+
+        // Nouveau compte : plus de connexion, mais l'appareil reste connu.
+        set_riot_account(&dir, "").unwrap();
+        assert_eq!(list(), [("Un".to_string(), false)]);
+        assert!(!live.join("Sessions").exists());
+        let empty = fs::read_to_string(live.join(RIOT_SETTINGS)).unwrap();
+        assert!(empty.starts_with("rso-authenticator:") && empty.contains("appareil"));
+        assert!(!empty.contains("token"));
+
+        fs::write(live.join(RIOT_SETTINGS), riot_settings(RIOT_B)).unwrap();
+        assert_eq!(
+            list(),
+            [("Deux".to_string(), true), ("Un".to_string(), false)]
+        );
+        set_riot_account(&dir, "a-1").unwrap();
+        assert_eq!(
+            list(),
+            [("Un".to_string(), true), ("Deux".to_string(), false)]
+        );
+        assert!(live.join("Sessions\\un").is_dir());
+        let back = fs::read_to_string(live.join(RIOT_SETTINGS)).unwrap();
+        assert_eq!(back, riot_settings(RIOT_A));
+
+        // Refus sans rien toucher : compte inconnu, puis connexion illisible.
+        assert!(set_riot_account(&dir, "c-3").is_err());
+        let odd = "            refresh_token: \"r\"\n";
+        fs::write(live.join(RIOT_SETTINGS), odd).unwrap();
+        assert!(set_riot_account(&dir, "b-2").is_err());
+        assert_eq!(fs::read_to_string(live.join(RIOT_SETTINGS)).unwrap(), odd);
+        assert!(dir.join(RIOT_SAVED).join("b-2").is_dir());
     }
 
     #[test]
@@ -1255,7 +1701,7 @@ mod tests {
     #[test]
     fn steam_account_switch() {
         let users = "\"users\"\n{\n\t\"1\"\n\t{\n\t\t\"AccountName\"\t\t\"un\"\n\t\t\"PersonaName\"\t\t\"1\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t\t\"AutoLogin\"\t\t\"1\"\n\t}\n\t\"2\"\n\t{\n\t\t\"AccountName\"\t\t\"deux\"\n\t\t\"PersonaName\"\t\t\"Deux\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t\t\"AutoLogin\"\t\t\"0\"\n\t}\n\t\"3\"\n\t{\n\t\t\"AccountName\"\t\t\"trois\"\n\t\t\"RememberPassword\"\t\t\"0\"\n\t}\n}\n";
-        let list = accounts(users, "UN").unwrap();
+        let list = saved_accounts(users, "UN").unwrap();
         let list: Vec<_> = list.iter().map(|a| (a.name.as_str(), a.current)).collect();
         assert_eq!(list, [("1", true), ("Deux", false)]);
 

@@ -15,6 +15,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICON
 /// Mémoire graphique visée pour les images.
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// Taille demandée pour une jaquette en nuances de gris.
+pub const GREY: u32 = 599;
+
 /// Une même image peut servir en vignette et en grand.
 type Key = (PathBuf, u32);
 
@@ -109,12 +112,23 @@ pub fn embedded(bytes: &[u8]) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, &image))
 }
 
+/// Fichier de Windows qui contient l'icône officielle de manette.
+pub fn gamepad() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("SystemRoot")?).join("System32\\ddores.dll"))
+}
+
+/// Numéro de cette icône dans le fichier, négatif pour SHDefExtractIconW.
+const GAMEPAD_ICON: i32 = -2207;
+
 fn decode(path: &Path, max_size: u32) -> Option<ColorImage> {
+    if path.ends_with("ddores.dll") {
+        return exe_icon(path, GAMEPAD_ICON, max_size as usize);
+    }
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
     {
-        return exe_icon(path, max_size as usize);
+        return exe_icon(path, 0, max_size as usize);
     }
     if let Some(icon) = rom_icon::read(path) {
         return Some(icon);
@@ -130,11 +144,16 @@ fn decode(path: &Path, max_size: u32) -> Option<ColorImage> {
     } else {
         image
     };
+    let image = if max_size == GREY {
+        image.grayscale()
+    } else {
+        image
+    };
     let size = [image.width() as usize, image.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, &image.to_rgba8()))
 }
 
-fn exe_icon(path: &Path, size: usize) -> Option<ColorImage> {
+fn exe_icon(path: &Path, index: i32, size: usize) -> Option<ColorImage> {
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut pixels = vec![0u8; size * size * 4];
     // SAFETY: `file` finit par un zéro, `pixels` a la taille décrite par `info`,
@@ -143,7 +162,7 @@ fn exe_icon(path: &Path, size: usize) -> Option<ColorImage> {
         let mut icon = std::ptr::null_mut();
         let found = SHDefExtractIconW(
             file.as_ptr(),
-            0,
+            index,
             0,
             &mut icon,
             std::ptr::null_mut(),
@@ -209,8 +228,9 @@ mod tests {
 
     #[test]
     fn icon_from_exe() {
-        let icon = exe_icon(Path::new("C:\\Windows\\explorer.exe"), 48).unwrap();
+        let icon = exe_icon(Path::new("C:\\Windows\\explorer.exe"), 0, 48).unwrap();
         assert!(icon.pixels().iter().any(|p| p.a() > 0));
-        assert!(exe_icon(Path::new("C:\\absent.exe"), 48).is_none());
+        assert!(exe_icon(Path::new("C:\\absent.exe"), 0, 48).is_none());
+        assert!(decode(&gamepad().unwrap(), 48).is_some());
     }
 }

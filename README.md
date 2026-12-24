@@ -10,17 +10,19 @@
 
 </div>
 
-**Gamarium** réunit tes jeux Steam, Epic et Riot, tes jeux d'émulateur et ceux que tu ajoutes à la main dans une seule bibliothèque, chacun avec son affiche.
+**Gamarium** réunit tes jeux Steam, Epic, Riot et GOG, tes jeux d'émulateur et ceux que tu ajoutes à la main dans une seule bibliothèque, chacun avec son affiche.
 
 <img src="docs/bibliotheque.png" alt="La bibliothèque de Gamarium, avec les affiches des jeux" width="100%">
 
 ## Fonctions
 
 - **Tout au même endroit** : jeux installés et non installés, favoris, recherche et tri.
+- **Installation sans quitter Gamarium** : Epic et GOG sans leur launcher, Steam et Riot avec leur launcher caché. Pause, reprise et courbes de débit.
 - **Affiches automatiques** : si un jeu n'en a pas, Gamarium la cherche en ligne.
 - **Temps de jeu** compté pour tous les jeux, même ceux d'émulateur, tant que Gamarium est ouvert.
-- **Comptes Steam** : « Jouer avec » un autre compte en un clic, parmi ceux dont Steam garde la connexion.
-- **Émulateurs** : 12 préréglages, et les programmes déjà présents sur ton PC sont détectés.
+- **Comptes Steam** : « Jouer avec » un autre compte en un clic, parmi ceux dont Steam garde la connexion. Les comptes Riot aussi.
+- **Émulateurs** : 12 préréglages, et les programmes déjà présents sur ton PC sont détectés. Qualité d'image et touches se règlent depuis Gamarium pour les plus courants.
+- **Manette pour les jeux PC** : chaque bouton peut envoyer une touche du clavier ou un clic. À éviter avec un jeu en ligne protégé par un anti-triche.
 - **Manette Xbox et clavier**, plein écran avec <kbd>F11</kbd>.
 - **10 thèmes**, et tu peux créer le tien dans un simple fichier texte.
 
@@ -42,11 +44,11 @@ Tu préfères sans le hub ? Prends `Gamarium-Setup.exe` dans les [versions de Ga
 
 ## Questions fréquentes
 
-**Gamarium remplace-t-il Steam ou Epic ?** Non. Ils restent nécessaires pour installer et lancer leurs jeux.
+**Gamarium remplace-t-il Steam ou Epic ?** Epic, oui pour la plupart des jeux : Gamarium les installe et les lance avec [legendary](https://github.com/legendary-gl/legendary). Steam et Riot restent nécessaires, mais cachés. Les jeux GOG passent par [gogdl](https://github.com/Heroic-Games-Launcher/heroic-gogdl). Ces deux programmes sont téléchargés au premier usage.
 
 **Fournit-il des jeux, des ROM ou des BIOS ?** Non, aucun, et aucun lien vers eux.
 
-**Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB.
+**Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Tes connexions Epic et GOG sont dans `%LOCALAPPDATA%\Gamarium` : ne partage jamais ce dossier. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB.
 
 ## Compiler
 
@@ -64,4 +66,4 @@ L'exe se trouve dans `target/release/gamarium.exe`. Pour lancer les tests : `car
 
 [MIT](LICENSE) pour le code. Les logos des émulateurs et de Discord gardent leur propre licence, voir [CREDITS.txt](assets/CREDITS.txt). Les affiches de jeux visibles dans `docs` appartiennent à leurs éditeurs.
 
-Gamarium n'est affilié ni à Valve, ni à Epic Games, ni à Riot Games, ni aux émulateurs cités.
+Gamarium n'est affilié ni à Valve, ni à Epic Games, ni à Riot Games, ni à GOG, ni aux émulateurs cités.

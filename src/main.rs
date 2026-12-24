@@ -2,15 +2,24 @@
 
 mod banners;
 mod covers;
+mod downloads;
 mod emulation;
+mod epic;
+mod gog;
 mod library;
+mod mapping;
 mod noel;
 mod pad;
+mod padkeys;
+mod padview;
+mod riot;
 mod rom_icon;
 mod session;
+mod steam;
 mod stores;
 mod theme;
 mod tidy;
+mod tuning;
 
 use covers::Covers;
 use eframe::egui::{
@@ -24,7 +33,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 use theme::Theme;
@@ -63,8 +72,9 @@ enum Show {
 struct Playing {
     id: String,
     events: Receiver<session::Event>,
+    quit: Sender<()>,
     started: bool,
-    /// Lancement accepté par Windows. Avant, Steam change peut-être de compte.
+    /// Lancement accepté par Windows. Avant, Steam ou Riot change peut-être de compte.
     opened: Option<Instant>,
 }
 
@@ -80,6 +90,7 @@ enum Page {
     Setup,
     Library,
     Game(String),
+    Downloads,
     Settings,
 }
 
@@ -102,6 +113,8 @@ struct Dragged(String);
 enum RowIcon {
     None,
     Glyph(&'static str),
+    /// Téléchargement, avec la part déjà faite.
+    Ring(f32),
     Image(Option<TextureHandle>),
 }
 
@@ -116,9 +129,21 @@ struct App {
     /// Images cherchées en ligne après l'analyse.
     images: Option<Receiver<Vec<Scan>>>,
     playing: Vec<Playing>,
+    /// Installation ou désinstallation en cours, Epic, Steam, Riot ou GOG.
+    job: Option<epic::Job>,
+    /// Téléchargement arrêté par « Pause ».
+    paused: Option<epic::Job>,
+    /// Dossiers des installations Epic pas finies, par jeu.
+    partials: HashMap<String, PathBuf>,
+    /// Jeux GOG installés par Gamarium.
+    gog: Vec<String>,
+    /// Installation dont l'arrêt attend un choix : garder ou effacer les fichiers.
+    stopping: Option<String>,
+    /// Jeux installés depuis l'ouverture de Gamarium, avec l'heure.
+    finished: Vec<(String, u64)>,
     /// Secondes de jeu pas encore enregistrées.
     unsaved: u64,
-    /// Comptes Steam connectés sur ce PC.
+    /// Comptes Steam et Riot connectés sur ce PC.
     accounts: Vec<stores::Account>,
     pad: Receiver<egui::Key>,
     focus: Focus,
@@ -147,6 +172,21 @@ struct App {
     editing: Option<Found>,
     /// Identifiant du jeu renommé et nom en cours de saisie.
     renaming: Option<(String, String)>,
+    /// Jeu à installer (identifiant, nom) et dossier proposé.
+    installing: Option<(String, String, PathBuf)>,
+    /// Émulateur dont la fenêtre de réglages est ouverte.
+    tuning: Option<Emulator>,
+    /// « Personnalisé » choisi, même si les valeurs sont encore celles d'un profil.
+    tuning_custom: bool,
+    /// Onglet « Touches » de cette fenêtre, et touche attendue.
+    tuning_keys: bool,
+    capture: Option<mapping::Capture>,
+    /// Onglet « Manette » des touches, pour un émulateur qui accepte aussi le clavier.
+    pad_tab: bool,
+    /// Manette dessinée. `None` : pas à l'écran.
+    pad_view: Option<padview::State>,
+    /// Jeu PC dont on règle la manette.
+    pad_game: Option<String>,
     /// Rangement proposé, un résultat par émulateur.
     tidying: Option<Vec<(String, Result<tidy::Plan, String>)>>,
     /// Rangement en cours.
@@ -268,9 +308,18 @@ impl App {
             scan: None,
             images: None,
             playing: Vec::new(),
+            job: None,
+            paused: None,
+            partials: epic::partials(),
+            gog: gog::installed().into_keys().collect(),
+            stopping: None,
+            finished: Vec::new(),
             unsaved: 0,
             accounts: Vec::new(),
-            pad: pad::listen(ctx.clone()),
+            pad: {
+                padkeys::listen();
+                pad::listen(ctx.clone())
+            },
             focus: Focus::None,
             typing: false,
             opened_at: f64::NEG_INFINITY,
@@ -296,6 +345,14 @@ impl App {
                 .map(|icon| ctx.load_texture("Discord", icon, Default::default())),
             editing: None,
             renaming: None,
+            installing: None,
+            tuning: None,
+            tuning_custom: false,
+            tuning_keys: false,
+            capture: None,
+            pad_tab: true,
+            pad_view: None,
+            pad_game: None,
             tidying: None,
             moving: None,
             removing: None,
@@ -356,6 +413,9 @@ impl App {
             let _guard = DOWNLOADS.lock();
             let _ = images_sender.send(scan(false));
             ctx.request_repaint();
+            // Un jeu acheté depuis apparaît à l'analyse suivante.
+            epic::refresh();
+            gog::refresh();
         });
         self.scan = Some(receiver);
         self.images = Some(images_receiver);
@@ -387,7 +447,7 @@ impl App {
                         self.messages.push(error);
                     }
                 }
-                self.accounts = stores::steam_accounts();
+                self.accounts = stores::accounts();
                 self.save();
             }
             Err(TryRecvError::Empty) => return,
@@ -433,7 +493,7 @@ impl App {
         self.library.games.iter_mut().find(|g| g.found.id == id)
     }
 
-    /// `account` : compte Steam à connecter d'abord. `None` garde le compte actuel.
+    /// `account` : compte Steam ou Riot à connecter d'abord. `None` garde le compte actuel.
     fn play(&mut self, ctx: &egui::Context, id: &str, account: Option<String>) {
         if self.play_state(id).is_some() {
             return;
@@ -444,7 +504,7 @@ impl App {
             return;
         };
         let wake = ctx.clone();
-        let events = session::play(&game.found, account, close_launcher, move |event| {
+        let (events, quit) = session::play(&game.found, account, close_launcher, move |event| {
             match event {
                 session::Event::Started if !stay_open => minimize(true),
                 session::Event::Ended if !stay_open => minimize(false),
@@ -456,16 +516,28 @@ impl App {
         self.playing.push(Playing {
             id: id.into(),
             events,
+            quit,
             started: false,
             opened: None,
         });
+        self.follow_pad_keys();
+    }
+
+    /// La manette suit la dernière partie lancée qui a des touches.
+    fn follow_pad_keys(&self) {
+        let games = self.playing.iter().rev().filter_map(|p| {
+            let mut games = self.library.games.iter();
+            games.find(|g| g.found.id == p.id && !g.pad_keys.is_empty())
+        });
+        let mut games = games.map(|g| (g.found.install_dir.clone(), g.pad_keys.clone()));
+        padkeys::follow(games.next());
     }
 
     /// Texte de « Jouer » pendant une partie. Un jeu jamais apparu peut être relancé.
     fn play_state(&self, id: &str) -> Option<&'static str> {
         let playing = self.playing.iter().find(|p| p.id == id)?;
         if playing.started {
-            return Some("En cours");
+            return Some("Quitter");
         }
         let late = playing.opened.is_some_and(|at| at.elapsed() >= LAUNCHING);
         (!late).then_some("Lancement…")
@@ -480,17 +552,29 @@ impl App {
                     Ok(session::Event::Opened) => {
                         p.opened = Some(Instant::now());
                         ctx.request_repaint_after(LAUNCHING);
-                        self.accounts = stores::steam_accounts();
+                        self.accounts = stores::accounts();
                         if let Some(game) = self.game_mut(&p.id) {
                             game.last_played = Some(library::now());
                         }
                         self.save();
                     }
                     Ok(session::Event::Failed(e)) => {
+                        if e == epic::OUTDATED {
+                            self.start_job(ctx, &p.id, epic::Task::Update);
+                        } else if e == epic::SIGNED_OUT {
+                            self.start_job(ctx, &p.id, epic::Task::Login);
+                        }
                         self.messages.push(e);
                         return false;
                     }
-                    Ok(session::Event::Started) => p.started = true,
+                    Ok(session::Event::Started) => {
+                        p.started = true;
+                        // Un nouveau compte Riot n'est connu qu'une fois connecté.
+                        self.accounts = stores::accounts();
+                    }
+                    Ok(session::Event::Stuck) => self
+                        .messages
+                        .push("Le jeu refuse de se fermer : ferme-le toi-même.".into()),
                     Ok(session::Event::Played(time)) => {
                         if let Some(game) = self.game_mut(&p.id) {
                             game.counted += time.as_secs();
@@ -506,10 +590,232 @@ impl App {
             }
         });
         self.playing = playing;
+        if ended {
+            self.follow_pad_keys();
+        }
         // Une coupure de courant ne fait perdre qu'une minute.
         if self.unsaved >= 60 || ended && self.unsaved > 0 {
             self.unsaved = 0;
             self.save();
+        }
+    }
+
+    fn start_job(&mut self, ctx: &egui::Context, id: &str, task: epic::Task) {
+        if self.job.is_some() {
+            let text = "Un jeu est déjà en cours d'installation : attends la fin.";
+            return self.messages.push(text.into());
+        }
+        let ctx = ctx.clone();
+        let before = self.paused.take_if(|p| p.id == id);
+        let before = before.and_then(|p| p.progress);
+        let wake = move || ctx.request_repaint();
+        self.job = Some(epic::Job::start(id, task, before, wake));
+    }
+
+    fn follow_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.job else { return };
+        let message = loop {
+            match job.steps.try_recv() {
+                Ok(epic::Step::State(state)) => {
+                    job.state = state;
+                    // Le joueur est dans son navigateur : on lui montre que son code est pris.
+                    if job.login.take().is_some() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                Ok(epic::Step::Progress(progress)) => {
+                    job.progress = Some(progress);
+                    job.state.clear();
+                }
+                Ok(epic::Step::Login { expired }) => job.login = Some(expired),
+                Ok(epic::Step::Done(message)) => break message,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break Some("L'opération a échoué.".into()),
+            }
+        };
+        self.partials = epic::partials();
+        self.gog = gog::installed().into_keys().collect();
+        if job.discard {
+            let id = job.id.clone();
+            self.job = None;
+            return self.start_job(ctx, &id, epic::Task::Discard);
+        }
+        if job.paused {
+            self.paused = self.job.take();
+            return;
+        }
+        if message.is_none() && job.is_download() {
+            self.finished.insert(0, (job.id.clone(), library::now()));
+        }
+        self.job = None;
+        self.messages.extend(message);
+        self.start_scan(ctx);
+    }
+
+    fn login_window(&mut self, ctx: &egui::Context) {
+        let Some((job, expired)) = self.job.as_ref().and_then(|j| Some((j, j.login?))) else {
+            return;
+        };
+        egui::Modal::new(egui::Id::unique("connexion")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            let gog = job.id.starts_with("gog:");
+            let store = if gog { "GOG" } else { "Epic" };
+            ui.label(RichText::new(format!("Connexion à {store}")).font(self.bold(1.4)));
+            ui.add_space(8.0);
+            if expired {
+                let text = "Ce code a expiré. Recharge la page (F5), puis refais l'étape 2.";
+                ui.label(RichText::new(text).strong());
+                ui.add_space(8.0);
+            }
+            ui.label("1.  Connecte-toi sur la page ouverte dans ton navigateur.");
+            ui.label(match gog {
+                true => "2.  Une page presque vide s'affiche : copie son adresse, avec Ctrl+L, puis Ctrl+C.",
+                false => "2.  Une page avec quelques lignes de code s'affiche : fais Ctrl+A, puis Ctrl+C.",
+            });
+            ui.label("3.  C'est tout : Gamarium continue tout seul.");
+            ui.add_space(8.0);
+            ui.label(format!(
+                "Ne montre cette page à personne : son code ouvre ton compte {store}."
+            ));
+            ui.add_space(8.0);
+            if ui.button("Annuler").clicked() {
+                job.stop();
+            }
+        });
+    }
+
+    /// Propose un dossier tout prêt, comme le launcher Epic.
+    fn install_window(&mut self, ctx: &egui::Context) {
+        let Some((id, name, mut dir)) = self.installing.take() else {
+            return;
+        };
+        let (mut install, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("installer")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(format!("Installer {name}")).font(self.bold(1.4)));
+            ui.add_space(8.0);
+            ui.label("Emplacement");
+            if id.starts_with("steam:") {
+                // Steam n'accepte que ses propres dossiers.
+                for library in stores::steam_libraries() {
+                    let label = library.display().to_string();
+                    ui.radio_value(&mut dir, library, label);
+                }
+                ui.label("Steam se ferme, puis se rouvre caché pour télécharger.");
+            } else {
+                if path_button(ui, &dir).clicked()
+                    && let Some(picked) = rfd::FileDialog::new().set_directory(&dir).pick_folder()
+                {
+                    dir = picked;
+                }
+                ui.label("Clique dessus pour changer. Le jeu aura son propre dossier dedans.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                install = ui.add(self.accent_button("Installer")).clicked();
+                cancel = ui.button("Annuler").clicked();
+            });
+        });
+        if install {
+            if let Err(e) = epic::check_writable(&dir) {
+                let why = match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => {
+                        "Windows protège ce dossier. Choisis-en un autre.".into()
+                    }
+                    _ => e.to_string(),
+                };
+                let text = format!("Impossible d'installer dans {} : {why}", dir.display());
+                return self.messages.push(text);
+            }
+            if id.starts_with("epic:") {
+                self.library.epic_dir = dir.clone();
+                self.save();
+            } else if id.starts_with("gog:") {
+                self.library.gog_dir = dir.clone();
+                self.save();
+            }
+            self.start_job(ctx, &id, epic::Task::Install(dir));
+        } else if !cancel && !modal.should_close() {
+            self.installing = Some((id, name, dir));
+        }
+    }
+
+    /// Arrêter une installation : garder ses fichiers pour plus tard, ou les effacer.
+    fn stop_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.stopping.take() else {
+            return;
+        };
+        // Fini pendant que la fenêtre était ouverte : plus rien à arrêter.
+        let Some(job) = self.transfers().find(|j| j.id == id) else {
+            return;
+        };
+        let size = downloads::size_text(job.progress.as_ref().map_or(0.0, |p| p.done));
+        let running = self.job.as_ref().is_some_and(|j| j.id == id);
+        let (mut discard, mut keep, mut cancel) = (false, false, false);
+        let modal = egui::Modal::new(egui::Id::unique("arreter")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new("Arrêter l'installation ?").font(self.bold(1.4)));
+            ui.add_space(8.0);
+            ui.label(format!("Déjà téléchargé : {size}."));
+            ui.label("Si tu gardes les fichiers, tu pourras reprendre plus tard, mais ils prennent de la place.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                discard = ui.add(self.accent_button("Effacer les fichiers")).clicked();
+                keep = ui.button("Garder les fichiers").clicked();
+                cancel = ui.button("Annuler").clicked();
+            });
+        });
+        if (discard || keep) && running {
+            if let Some(job) = &mut self.job {
+                job.discard = discard;
+                job.stop();
+            }
+        } else if discard {
+            self.start_job(ctx, &id, epic::Task::Discard);
+        } else if keep {
+            self.paused = None;
+        } else if !cancel && !modal.should_close() {
+            self.stopping = Some(id);
+        }
+    }
+
+    /// Dossier proposé pour un jeu que Gamarium sait installer lui-même.
+    fn default_dir(&self, id: &str) -> Option<PathBuf> {
+        match id.split_once(':')?.0 {
+            "epic" if self.library.epic_dir.as_os_str().is_empty() => Some(epic::default_dir()),
+            "epic" => Some(self.library.epic_dir.clone()),
+            "gog" if self.library.gog_dir.as_os_str().is_empty() => Some(gog::default_dir()),
+            "gog" => Some(self.library.gog_dir.clone()),
+            "steam" => stores::steam_libraries().into_iter().next(),
+            "riot" => stores::riot_root(),
+            _ => None,
+        }
+    }
+
+    fn uninstall(&mut self, ctx: &egui::Context, id: &str, game: &Game) {
+        if let Some(app) = id.strip_prefix("steam:") {
+            // Steam demande lui-même la confirmation.
+            let uri = format!("steam://uninstall/{app}");
+            return self.report(library::launch(&library::Launch::Uri(uri)));
+        }
+        let dir = game.found.install_dir.clone();
+        let saves = match id.starts_with("gog:") {
+            true => " Tout ce dossier est effacé, avec les sauvegardes que le jeu y garde.",
+            false => "",
+        };
+        let text = format!(
+            "Supprimer {} de ce PC ?\n\n{}\n\nLe jeu reste sur ton compte {}.{saves}",
+            game.name(),
+            dir.display(),
+            game.source
+        );
+        let answer = rfd::MessageDialog::new()
+            .set_title("Désinstaller")
+            .set_description(text)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            self.start_job(ctx, id, epic::Task::Uninstall(dir));
         }
     }
 
@@ -853,6 +1159,515 @@ impl App {
         }
     }
 
+    /// Réglages graphiques d'un émulateur. Chaque choix est écrit tout de suite dans son fichier.
+    fn tuning_window(&mut self, ctx: &egui::Context) {
+        let Some(emulator) = self.tuning.clone() else {
+            return;
+        };
+        let settings = tuning::settings(&emulator);
+        // Relu à chaque image : l'émulateur, ouvert d'ici, peut l'avoir changé.
+        let config = tuning::config(&emulator);
+        let current = config.as_ref().map(|file| tuning::read(&emulator, file));
+        let mut chosen = None;
+        let mut custom = self.tuning_custom;
+        let mut keys = self.tuning_keys && !settings.is_empty();
+        let mut capture = self.capture.take().filter(|_| keys);
+        let mut mapped = None;
+        let mut pad_tab = self.pad_tab;
+        let mut view = self.pad_view.take();
+        let (mut open, mut close) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("réglages")).frame(roomy(ctx)).show(ctx, |ui| {
+            let height = ctx.content_rect().height() - 70.0;
+            let area = egui::ScrollArea::vertical()
+                .min_scrolled_height(height)
+                .max_height(height);
+            area.show(ui, |ui| {
+                // Assez large pour la manette, montrée à l'image d'avant.
+                let width = if view.is_some() { pad_width(ui, 445.0) } else { 520.0 };
+                ui.set_width(width);
+                let title = format!("Réglages : {}", emulator.name);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).font(self.bold(1.4)));
+                    if !settings.is_empty() {
+                        ui.add_space(16.0);
+                        ui.selectable_value(&mut keys, false, "Image");
+                        ui.selectable_value(&mut keys, true, "Touches");
+                    }
+                });
+                ui.add_space(8.0);
+                match (&config, &current) {
+                    _ if settings.is_empty() => {
+                        ui.label("Gamarium ne sait pas changer les réglages de cet émulateur : ouvre-le.");
+                    }
+                    _ if keys => match mapping::load(&emulator, config.as_deref()) {
+                        Ok(Some(mapping)) => {
+                            let pad = if mapping.both() { pad_tab } else { mapping.uses_pad() };
+                            mapped = self.mapping_tabs(ui, &emulator, &mapping, pad, &mut pad_tab);
+                            if pad {
+                                let view = view.get_or_insert_default();
+                                mapped = mapped.take().or(self.emulator_pad(ui, &emulator, &mapping, view));
+                            } else {
+                                view = None;
+                                let keyboard = self.keyboard_panel(ui, &emulator, &mapping, &mut capture);
+                                mapped = mapped.take().or(keyboard);
+                            }
+                        }
+                        Ok(None) => {
+                            ui.label("Ouvre cet émulateur une première fois, puis ferme-le : il crée ses réglages.");
+                        }
+                        Err(e) => {
+                            ui.label(e);
+                        }
+                    },
+                    (Some(file), Some(Ok(values))) => {
+                        ui.label("Fais le choix émulateur fermé. Il vaut pour tous ses jeux.");
+                        ui.add_space(8.0);
+                        let active = tuning::active(&emulator, values).filter(|_| !custom);
+                        ui.horizontal(|ui| {
+                            let mut button = |name, hint, selected| {
+                                let button = egui::Button::new(name)
+                                    .selected(selected)
+                                    .min_size(vec2(120.0, 38.0));
+                                ui.add(button).on_hover_text(hint).clicked()
+                            };
+                            for (i, (name, hint)) in tuning::profiles(&emulator).into_iter().enumerate()
+                            {
+                                if button(name, hint, active == Some(i)) {
+                                    chosen = Some(tuning::profile(&emulator, i));
+                                    custom = false;
+                                }
+                            }
+                            let hint = "Tes propres choix, dans les listes en dessous. Gamarium les garde si tu essaies un autre profil.";
+                            if button("Personnalisé", hint, active.is_none()) && active.is_some() {
+                                chosen = tuning::custom(&emulator, file);
+                                custom = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        egui::Grid::new("choix")
+                            .num_columns(2)
+                            .spacing(vec2(24.0, 10.0))
+                            .show(ui, |ui| {
+                                for (i, setting) in settings.iter().enumerate() {
+                                    let value = values[i].as_deref().unwrap_or("");
+                                    let is = |v: &str| tuning::same(v, value);
+                                    let name = setting.choices.iter().find(|(_, v)| is(v));
+                                    let name = match name {
+                                        Some((name, _)) => name,
+                                        None if value.is_empty() => "Réglage d'origine",
+                                        None => value,
+                                    };
+                                    let label = ui.label(setting.label);
+                                    egui::ComboBox::from_id_salt(setting.label)
+                                        .selected_text(name)
+                                        .width(240.0)
+                                        .show_ui(ui, |ui| {
+                                            for (name, v) in setting.choices {
+                                                if ui.selectable_label(is(v), *name).clicked() {
+                                                    let mut values = vec![None; settings.len()];
+                                                    values[i] = Some(v.to_string());
+                                                    chosen = Some(values);
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .labelled_by(label.id);
+                                    ui.end_row();
+                                }
+                            });
+                        if let Some(before) = tuning::before(&emulator, file)
+                            && before != *values
+                        {
+                            ui.add_space(8.0);
+                            let button = ui.button("Remettre mes réglages d'avant");
+                            let hint = "Ceux d'avant le premier changement fait par Gamarium.";
+                            if button.on_hover_text(hint).clicked() {
+                                chosen = Some(before);
+                            }
+                        }
+                    }
+                    (_, Some(Err(e))) => {
+                        ui.label(e);
+                    }
+                    _ => {
+                        ui.label("Ouvre cet émulateur une première fois, puis ferme-le : il crée ses réglages.");
+                    }
+                }
+                // Le bandeau des messages est caché par cette fenêtre.
+                for message in &self.messages {
+                    ui.colored_label(self.theme.accent, message);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let hint = "Ouvre l'émulateur sans jeu, pour tous ses autres réglages.";
+                    let label = match &current {
+                        Some(Ok(_)) if !settings.is_empty() => "Plus de réglages dans",
+                        _ => "Ouvrir",
+                    };
+                    let label = format!("{label} {}", emulator.name);
+                    open = ui.button(label).on_hover_text(hint).clicked();
+                    close = ui.add(self.accent_button("Fermer")).clicked();
+                });
+            });
+        });
+        if let (Some(values), Some(file)) = (chosen, &config) {
+            self.messages.clear();
+            let result = tuning::apply(&emulator, file, &values);
+            if result.is_err() {
+                custom = self.tuning_custom;
+            }
+            self.report(result);
+        }
+        self.tuning_custom = custom;
+        if let Some(result) = mapped {
+            self.messages.clear();
+            self.report(result);
+        }
+        self.tuning_keys = keys;
+        self.capture = capture;
+        self.pad_tab = pad_tab;
+        self.pad_view = view.filter(|_| keys);
+        if open {
+            self.report(library::launch(&Launch::Exe {
+                dir: parent(&emulator.exe),
+                path: emulator.exe,
+                args: String::new(),
+            }));
+        }
+        if close || modal.should_close() {
+            self.tuning = None;
+            self.tuning_custom = false;
+            self.capture = None;
+            self.pad_view = None;
+        }
+    }
+
+    /// Choix entre manette et clavier, et touches par défaut.
+    fn mapping_tabs(
+        &self,
+        ui: &mut Ui,
+        emulator: &Emulator,
+        mapping: &mapping::Mapping,
+        current: bool,
+        tab: &mut bool,
+    ) -> Option<Result<(), String>> {
+        let mut result = None;
+        ui.horizontal(|ui| {
+            for (name, pad) in [("Manette", true), ("Clavier", false)] {
+                let button = egui::Button::new(name)
+                    .selected(current == pad)
+                    .min_size(vec2(120.0, 34.0));
+                let mut button = ui.add(button);
+                if !mapping.both() {
+                    let hint = format!("{} accepte l'un ou l'autre, pas les deux.", emulator.name);
+                    button = button.on_hover_text(hint);
+                }
+                if button.clicked() && mapping.both() {
+                    *tab = pad;
+                } else if button.clicked() && current != pad {
+                    result = Some(mapping.switch(emulator, pad));
+                }
+            }
+            if ui.button("Touches par défaut").clicked() {
+                result = Some(mapping.set_defaults(emulator, current));
+            }
+            // Toujours là, sinon les boutons bougent sous la souris au premier changement.
+            let button = egui::Button::new("Remettre mes touches d'avant");
+            let hint = "Celles d'avant le premier changement fait par Gamarium.";
+            let button = ui.add_enabled(mapping.has_before(), button);
+            if button.on_hover_text(hint).clicked() {
+                result = Some(mapping.restore(emulator));
+            }
+        });
+        ui.add_space(8.0);
+        result
+    }
+
+    /// Manette d'un émulateur : chaque bouton reçoit un bouton de la console.
+    fn emulator_pad(
+        &self,
+        ui: &mut Ui,
+        emulator: &Emulator,
+        mapping: &mapping::Mapping,
+        view: &mut padview::State,
+    ) -> Option<Result<(), String>> {
+        let accepts = |input| mapping.accepts(input);
+        let label = |input| {
+            let labels = mapping.on_pad(input).into_iter();
+            let labels: Vec<_> = labels.map(|i| mapping.controls[i].label).collect();
+            labels.join(" + ")
+        };
+        self.draw_pad(ui, view, accepts, label, |ways| mapping.whole(ways));
+        let mut result = None;
+        self.choices(
+            ui,
+            view,
+            accepts,
+            &["Émulateur fermé, sinon il efface le changement."],
+            |ui, input| {
+                let now = mapping.on_pad(input);
+                ui.label("Sur la console, ce bouton fait :");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, control) in mapping.controls.iter().enumerate() {
+                        let offered = mapping.offered(i, input) || now.contains(&i);
+                        if offered && chip(ui, control.label, now.contains(&i)) {
+                            result = Some(mapping.assign(emulator, input, Some(i)));
+                        }
+                    }
+                    if chip(ui, "Rien", now.is_empty()) {
+                        result = Some(mapping.assign(emulator, input, None));
+                    }
+                });
+                result.is_some()
+            },
+        );
+        result
+    }
+
+    /// Dessin de la manette. Un clic ou un appui choisit le bouton à régler.
+    fn draw_pad(
+        &self,
+        ui: &mut Ui,
+        view: &mut padview::State,
+        accepts: impl Fn(usize) -> bool + Copy,
+        label: impl Fn(usize) -> String + Copy,
+        whole: impl Fn(&[usize]) -> Option<&'static str> + Copy,
+    ) {
+        view.follow_pad(ui.ctx(), accepts);
+        let values =
+            std::array::from_fn(|i| padview::summary(&padview::SPOTS[i], accepts, label, whole));
+        if let Some(i) = padview::show(ui, &self.theme, view, &values) {
+            let mut inputs = padview::SPOTS[i].inputs.iter().copied();
+            view.selected = inputs.find(|input| accepts(*input));
+        }
+    }
+
+    /// Choix pour le bouton sélectionné. `fill` rend vrai une fois le choix fait.
+    fn choices(
+        &self,
+        ui: &mut Ui,
+        view: &mut padview::State,
+        accepts: impl Fn(usize) -> bool,
+        notes: &[&str],
+        fill: impl FnOnce(&mut Ui, usize) -> bool,
+    ) {
+        ui.add_space(16.0);
+        let frame = Frame::new()
+            .fill(self.theme.card.gamma_multiply(0.45))
+            .stroke(Stroke::new(1.0, self.theme.border()))
+            .corner_radius(self.theme.rounding)
+            .inner_margin(12.0);
+        frame.show(ui, |ui| {
+            // Hauteur fixe : la manette ne bouge pas quand les choix apparaissent.
+            ui.set_min_size(vec2(ui.available_width(), 146.0));
+            let Some(input) = view.selected else {
+                let text = match view.connected() {
+                    true => "Appuie sur un bouton de ta manette, ou clique dessus",
+                    false => "Clique sur un bouton, ou allume ta manette et appuie dessus",
+                };
+                ui.vertical_centered(|ui| {
+                    ui.add_space(34.0);
+                    ui.label(RichText::new(text).font(self.bold(1.2)));
+                    ui.add_space(6.0);
+                    for note in notes {
+                        ui.label(RichText::new(*note).small().color(self.theme.weak()));
+                    }
+                });
+                return;
+            };
+            ui.horizontal(|ui| {
+                let title = RichText::new(padview::title(input)).font(self.bold(1.2));
+                ui.label(title.color(self.theme.accent));
+                let ways = padview::spot_of(input).inputs;
+                for &other in ways.iter().filter(|i| ways.len() > 1 && accepts(**i)) {
+                    if chip(ui, padview::way(other), other == input) {
+                        view.selected = Some(other);
+                    }
+                }
+            });
+            if fill(ui, input) {
+                view.selected = None;
+            }
+        });
+    }
+
+    /// Manette d'un jeu PC : chaque bouton enfonce une touche du clavier ou de la souris.
+    fn pad_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.pad_game.clone() else {
+            return;
+        };
+        let Some(game) = self.game_mut(&id) else {
+            self.pad_game = None;
+            return;
+        };
+        let (name, before) = (game.name().to_string(), game.pad_keys.clone());
+        let mut keys = before.clone();
+        let mut view = self.pad_view.take().unwrap_or_default();
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("manette")).frame(roomy(ctx)).show(ctx, |ui| {
+            let height = ctx.content_rect().height() - 70.0;
+            let area = egui::ScrollArea::vertical()
+                .min_scrolled_height(height)
+                .max_height(height);
+            area.show(ui, |ui| {
+                ui.set_width(pad_width(ui, 390.0));
+                let title = format!("Manette : {name}");
+                ui.label(RichText::new(title).font(self.bold(1.4)));
+                ui.add_space(8.0);
+                let label = |input| {
+                    let key = before.keys.get(&input);
+                    key.map_or(String::new(), |k| mapping::name(mapping::Input::Key(*k)))
+                };
+                let whole = |ways: &[usize]| {
+                    let mouse = padkeys::stick(ways[0]).is_some_and(|s| before.mouse[s]);
+                    mouse.then_some("Souris")
+                };
+                self.draw_pad(ui, &mut view, |_| true, label, whole);
+                let typed = view.typed();
+                let notes = [
+                    "Marche quand tu lances le jeu depuis Gamarium. Si le jeu lit déjà la manette, il reçoit les deux : enlève ce bouton dans ses options.",
+                    "Jeu en ligne avec anti-triche : des touches envoyées par un programme peuvent être mal vues, à tes risques.",
+                ];
+                    self.choices(ui, &mut view, |_| true, &notes, |ui, input| {
+                    const ESCAPE: u16 = 0x1B;
+                    let mut key = match typed {
+                        mapping::Captured::Done(mapping::Input::Key(key)) => Some(key),
+                        mapping::Captured::Cancelled => return true,
+                        _ => None,
+                    };
+                    ui.label("Appuie sur la touche du clavier voulue, ou choisis :");
+                    let mut done = false;
+                    ui.horizontal_wrapped(|ui| {
+                        let now = before.keys.get(&input).copied();
+                        for vk in [0x01, 0x02, 0x04, 0x20, 0x0D, ESCAPE, 0x09, 0xA0, 0xA2] {
+                            let name = mapping::name(mapping::Input::Key(vk));
+                            if chip(ui, &name, now == Some(vk)) {
+                                key = Some(vk);
+                            }
+                        }
+                        if chip(ui, "Rien", false) {
+                            keys.clear(input);
+                            done = true;
+                        }
+                    });
+                    let ways = padview::spot_of(input).inputs;
+                    if ways.len() > 1 {
+                        ui.horizontal(|ui| {
+                            ui.label("Les quatre sens d'un coup :");
+                            let letters = mapping::stick_keys();
+                            let arrows = [0x26, 0x28, 0x25, 0x27];
+                            let [up, down, left, right] =
+                                letters.map(|k| mapping::name(mapping::Input::Key(k)));
+                            let letters_name = format!("{up}{left}{down}{right}");
+                            for (name, four) in [(letters_name.as_str(), letters), ("Flèches", arrows)]
+                            {
+                                if chip(ui, name, false) {
+                                    for (way, key) in ways.iter().zip(four) {
+                                        keys.set(*way, key);
+                                    }
+                                    done = true;
+                                }
+                            }
+                            if let Some(stick) = padkeys::stick(ways[0])
+                                && chip(ui, "Souris", before.mouse[stick])
+                            {
+                                ways[..4].iter().for_each(|way| keys.clear(*way));
+                                keys.mouse[stick] = true;
+                                done = true;
+                            }
+                        });
+                    }
+                    if let Some(key) = key {
+                        keys.set(input, key);
+                        done = true;
+                    }
+                    done
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    close = ui.add(self.accent_button("Fermer")).clicked();
+                    let button = egui::Button::new("Tout effacer").min_size(vec2(0.0, 38.0));
+                    if ui.add_enabled(!before.is_empty(), button).clicked() {
+                        keys = Default::default();
+                    }
+                });
+            });
+        });
+        if keys != before
+            && let Some(game) = self.game_mut(&id)
+        {
+            game.pad_keys = keys;
+            self.save();
+            self.follow_pad_keys();
+        }
+        self.pad_view = Some(view);
+        if close || modal.should_close() {
+            self.pad_view = None;
+            self.pad_game = None;
+        }
+    }
+
+    /// Touches du clavier d'un émulateur. Rend le résultat du changement demandé, s'il y en a un.
+    fn keyboard_panel(
+        &self,
+        ui: &mut Ui,
+        emulator: &Emulator,
+        mapping: &mapping::Mapping,
+        capture: &mut Option<mapping::Capture>,
+    ) -> Option<Result<(), String>> {
+        use mapping::{Capture, Captured, Slot};
+        let mut result = None;
+        if let Some(waiting) = capture {
+            match waiting.poll() {
+                Captured::Waiting => ui.ctx().request_repaint(),
+                Captured::Cancelled => *capture = None,
+                Captured::Done(input) => {
+                    result = Some(mapping.set(emulator, waiting.control, Some(input)));
+                    *capture = None;
+                }
+            }
+        }
+        ui.label("Émulateur fermé, clique sur une case puis appuie sur la touche voulue. Échap annule, un clic droit vide la case.");
+        if mapping.mouse() {
+            ui.label("Les boutons de la souris marchent aussi.");
+        }
+        ui.add_space(8.0);
+        let table = egui::Grid::new("touches")
+            .num_columns(2)
+            .spacing(vec2(24.0, 6.0));
+        let fill = |ui: &mut Ui| {
+            for (i, control) in mapping.controls.iter().enumerate() {
+                let label = ui.label(control.label);
+                let waiting = capture.as_ref().is_some_and(|c| c.control == i);
+                let slot = &mapping.slots[i][0];
+                let text = match slot {
+                    _ if waiting => "Appuie…".to_string(),
+                    Slot::Empty => "—".into(),
+                    Slot::Is(input) => mapping::name(*input),
+                    Slot::Other(_) => "Autre".into(),
+                };
+                let button = egui::Button::new(text)
+                    .selected(waiting)
+                    .min_size(vec2(170.0, 28.0));
+                let mut cell = ui.add(button).labelled_by(label.id);
+                if let Slot::Other(raw) = slot {
+                    cell = cell.on_hover_text(format!("Réglé dans l'émulateur : {raw}"));
+                }
+                if cell.clicked() {
+                    *capture = Some(Capture::new(i));
+                } else if cell.secondary_clicked() {
+                    result = Some(mapping.set(emulator, i, None));
+                }
+                ui.end_row();
+            }
+        };
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| table.show(ui, fill));
+        result
+    }
+
     /// Indices des jeux à afficher, filtrés et triés.
     fn visible_games(&self) -> Vec<usize> {
         let search = banners::key(&self.search);
@@ -965,6 +1780,10 @@ impl App {
             RowIcon::Image(None) => {
                 painter.rect_filled(slot, 4, theme.card);
             }
+            RowIcon::Ring(share) => {
+                let rest = theme.weak();
+                downloads::paint_ring(painter, slot.center(), share, rest, theme.accent);
+            }
             RowIcon::Glyph(glyph) => {
                 let color = if selected { theme.accent } else { theme.weak() };
                 let font = FontId::proportional(theme.font_size * 1.15);
@@ -1052,9 +1871,10 @@ impl App {
             .cloned()
             .or_else(|| Some(emulator()?.exe.clone()))
             .or_else(|| {
-                let mut games = self.library.games.iter();
+                // Le dernier ajouté est en fin de liste.
+                let mut games = self.library.games.iter().rev();
                 let game = games.find(|g| g.source == source && source == MANUAL)?;
-                game.found.icon.clone()
+                game.found.icon.clone().or_else(covers::gamepad)
             })
     }
 
@@ -1187,7 +2007,7 @@ impl App {
                 lines.extend(games.iter().copied().map(Line::Game));
             }
         }
-        let footer = 2.0 * ROW_HEIGHT + 22.0;
+        let footer = 3.0 * ROW_HEIGHT + 24.0;
         let height = (ui.available_height() - footer).max(ROW_HEIGHT);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1274,6 +2094,7 @@ impl App {
             });
         ui.add_space(6.0);
         ui.separator();
+        self.downloads_row(ui);
         let icon = RowIcon::Image(self.discord.clone());
         if self
             .row(ui, false, icon, "Rejoindre le Discord", "")
@@ -1577,7 +2398,10 @@ impl App {
         ui.horizontal_top(|ui| {
             ui.add_space(margin);
             let (cover, _) = ui.allocate_exact_size(vec2(180.0, 270.0), Sense::hover());
-            self.paint_cover(ui, cover, &game);
+            match self.share(id) {
+                Some(share) => self.paint_installing(ui, cover, &game, share),
+                None => self.paint_cover(ui, cover, &game),
+            }
             ui.painter().rect_stroke(
                 cover,
                 self.theme.rounding,
@@ -1593,6 +2417,10 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| self.game_actions(ui, id, &game, 38.0));
                 ui.add_space(16.0);
+                if self.share(id).is_some() {
+                    self.download_card(ui, id);
+                    ui.add_space(16.0);
+                }
                 self.game_facts(ui, &game);
             });
         });
@@ -1601,33 +2429,132 @@ impl App {
 
     fn game_actions(&mut self, ui: &mut Ui, id: &str, game: &Game, height: f32) {
         let installable = game.installable();
-        let state = self.play_state(id);
-        let label = state.unwrap_or(if installable { "Installer" } else { "Jouer" });
+        let job = self.job.as_ref().filter(|j| j.id == id);
+        // Pendant le téléchargement, « Pause » et « Arrêter » sont sur sa carte.
+        let can_stop = job.is_some_and(|j| j.can_stop && !j.is_download());
+        let working = job.map(|j| match (&j.progress, j.state.as_str()) {
+            (Some(p), "") => format!("{} {}", j.verb(), downloads::percent(p.share())),
+            _ => j.state.clone(),
+        });
+        let state = working.as_deref().or(self.play_state(id));
+        let paused = self.paused.as_ref().filter(|p| p.id == id);
+        let resume = paused.map(|p| p.task.clone());
+        // En pause, la croix de la carte propose déjà d'effacer.
+        let partial = self.partials.get(id).cloned();
+        let partial = partial.filter(|_| installable && resume.is_none());
+        let label = state.unwrap_or(match (&resume, installable) {
+            (Some(_), _) => "Reprendre",
+            _ if partial.is_some() => "Reprendre",
+            (None, true) => "Installer",
+            (None, false) => "Jouer",
+        });
         let main = self.accent_button(label).min_size(vec2(150.0, height));
-        let ready = state.is_none() && (game.installed || installable);
-        let main = ui.add_enabled(ready, main);
+        let playing = self.playing.iter().find(|p| p.id == id && p.started);
+        let quit = playing.map(|p| p.quit.clone());
+        let ready = quit.is_some() || state.is_none() && (game.installed || installable);
+        let mut main = ui.add_enabled(ready, main);
+        if quit.is_some() {
+            main = main.on_hover_text(
+                "Arrête le jeu tout de suite : ce qui n'est pas sauvegardé est perdu.",
+            );
+        }
         if ready && matches!(self.focus, Focus::First) {
             self.focus = Focus::None;
             main.request_focus();
         }
         let clicked = main.clicked();
-        if clicked && installable {
+        if let Some(quit) = quit {
+            if clicked {
+                let _ = quit.send(());
+            }
+        } else if clicked && let Some(task) = resume {
+            self.start_job(ui.ctx(), id, task);
+        } else if clicked && let Some(base) = partial.as_ref().and_then(|p| p.parent()) {
+            self.start_job(ui.ctx(), id, epic::Task::Install(base.into()));
+        } else if clicked
+            && installable
+            && let Some(dir) = self.default_dir(id)
+        {
+            self.installing = Some((id.into(), game.name().into(), dir));
+        } else if clicked && installable {
             // Ouvre l'installation dans le launcher de la plateforme.
             self.report(library::launch(&game.found.launch));
         } else if clicked {
             self.play(ui.ctx(), id, None);
         }
         let button = |label: &str| egui::Button::new(label.to_owned()).min_size(vec2(0.0, height));
-        if game.installed && id.starts_with("steam:") {
-            let others = self.accounts.iter().filter(|a| !a.current);
+        if can_stop
+            && ui.add(button("Arrêter")).clicked()
+            && let Some(job) = &self.job
+        {
+            job.stop();
+        }
+        if let Some(dir) = partial.filter(|_| state.is_none())
+            && ui
+                .add(button("Effacer les fichiers"))
+                .on_hover_text(
+                    "Efface ce qui a été téléchargé avant l'arrêt, pour libérer la place.",
+                )
+                .clicked()
+        {
+            let text = format!(
+                "Effacer les fichiers déjà téléchargés de {} ?\n\n{}\n\nLe jeu reste sur ton compte {}.",
+                game.name(),
+                dir.display(),
+                game.source
+            );
+            let answer = rfd::MessageDialog::new()
+                .set_title("Effacer les fichiers")
+                .set_description(text)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer == rfd::MessageDialogResult::Yes {
+                self.start_job(ui.ctx(), id, epic::Task::Discard);
+            }
+        }
+        let has_epic = id.starts_with("epic:") && self.launchers.contains_key("Epic");
+        let direct = ["epic:", "steam:", "riot:", "gog:"]
+            .iter()
+            .any(|s| id.starts_with(s));
+        if direct && installable && state.is_none() && self.launchers.contains_key(&game.source) {
+            let hint = match has_epic {
+                true => "Pour les jeux EA et Ubisoft, ou si l'installation directe échoue.",
+                false => "Si l'installation directe échoue.",
+            };
+            let by_store = ui.add(button(&format!("Installer avec {}", game.source)));
+            if by_store.on_hover_text(hint).clicked() {
+                self.report(library::launch(&game.found.launch));
+            }
+        }
+        if game.installed {
+            let mut others = self.accounts.iter();
             let mut chosen = None;
-            for account in others {
+            for account in others
+                .by_ref()
+                .filter(|a| !a.current && id.starts_with(a.games))
+            {
                 let label = format!("Jouer avec {}", account.name);
+                let hint = format!(
+                    "{} se ferme, change de compte, puis lance le jeu.",
+                    game.source
+                );
                 let button = ui
                     .add_enabled(state.is_none(), button(&label))
-                    .on_hover_text("Steam se ferme, change de compte, puis lance le jeu.");
+                    .on_hover_text(hint);
                 if button.clicked() {
                     chosen = Some(account.login.clone());
+                }
+            }
+            if id.starts_with("riot:") {
+                let button = ui
+                    .add_enabled(state.is_none(), button("+  Autre compte Riot"))
+                    .on_hover_text(
+                        "Riot montre sa page de connexion : coche « Rester connecté ». \
+                         Le compte actuel reste enregistré. Ne clique pas sur « Se déconnecter » \
+                         dans Riot : il faudrait retaper son mot de passe.",
+                    );
+                if button.clicked() {
+                    chosen = Some(String::new());
                 }
             }
             if chosen.is_some() {
@@ -1648,8 +2575,64 @@ impl App {
         if !installable && ui.add(button("Ouvrir le dossier")).clicked() {
             self.report(library::open_folder(&game.found.install_dir));
         }
+        if has_epic && game.installed && state.is_none() {
+            let app = id.trim_start_matches("epic:");
+            let direct = matches!(&game.found.launch, library::Launch::Uri(u) if u.starts_with(epic::PREFIX));
+            let (label, hint) = match direct {
+                false => (
+                    "Ne plus passer par Epic",
+                    "Tu te connectes une fois à Epic, puis Gamarium lance ce jeu lui-même.",
+                ),
+                true => (
+                    "Repasser par Epic",
+                    "Si le jeu ne marche pas sans le launcher Epic. Aucun fichier n'est supprimé.",
+                ),
+            };
+            if ui.add(button(label)).on_hover_text(hint).clicked() {
+                if !direct {
+                    let task = epic::Task::Import(game.found.install_dir.clone());
+                    self.start_job(ui.ctx(), id, task);
+                } else if stores::epic_knows(app) {
+                    self.start_job(ui.ctx(), id, epic::Task::Release);
+                } else {
+                    let text = "Ce jeu a été installé par Gamarium : Epic ne le connaît pas.";
+                    self.messages.push(text.into());
+                }
+            }
+        }
+        let by_us = id.strip_prefix("gog:");
+        let by_us = by_us.is_some_and(|app| self.gog.iter().any(|g| g == app));
+        if by_us && game.installed && state.is_none() {
+            let update = ui.add(button("Mettre à jour"));
+            if update
+                .on_hover_text("Demande à GOG s'il y a une version plus récente, et l'installe.")
+                .clicked()
+            {
+                self.start_job(ui.ctx(), id, epic::Task::Update);
+            }
+        }
+        let removable = id.starts_with("epic:") || id.starts_with("steam:") || by_us;
+        if removable && game.installed {
+            let button = ui.add_enabled(state.is_none(), button("Désinstaller"));
+            if button.clicked() {
+                self.uninstall(ui.ctx(), id, game);
+            }
+        }
         if game.is_rom() && ui.add(button("Renommer")).clicked() {
             self.renaming = Some((id.into(), game.name().into()));
+        }
+        let mut emulators = self.library.emulators.iter();
+        if let Some(emulator) = emulators.find(|e| e.name == game.source)
+            && ui.add(button("Réglages de l'émulateur")).clicked()
+        {
+            self.tuning = Some(emulator.clone());
+        }
+        if game.installed && !game.is_rom() {
+            let hint = "Pour un jeu sans prise en charge des manettes, ou pour ajouter une touche.";
+            let button = ui.add(button("Touches de la manette"));
+            if button.on_hover_text(hint).clicked() {
+                self.pad_game = Some(id.into());
+            }
         }
         if ui.add(button("Changer la jaquette")).clicked() {
             self.choose_cover(id);
@@ -1699,6 +2682,14 @@ impl App {
                     ui.colored_label(weak, "Plateforme");
                     ui.label(&game.source);
                     ui.end_row();
+                    let mut accounts = self.accounts.iter();
+                    if let Some(account) =
+                        accounts.find(|a| a.current && game.found.id.starts_with(a.games))
+                    {
+                        ui.colored_label(weak, "Compte actuel");
+                        ui.label(&account.name);
+                        ui.end_row();
+                    }
                     ui.colored_label(weak, "État");
                     ui.label(if game.installed {
                         "Installé"
@@ -1859,13 +2850,20 @@ impl App {
         });
         let mut emulators = self.library.emulators.iter();
         let emulator = emulators.find(|e| Some(&e.name) == self.source.as_ref());
-        if let Some(dir) = emulator.map(|e| e.roms_dir.clone())
-            && ui
-                .button("Ouvrir le dossier des jeux")
-                .on_hover_text(dir.display().to_string())
-                .clicked()
-        {
-            self.report(library::open_folder(&dir));
+        if let Some(emulator) = emulator.cloned() {
+            ui.horizontal(|ui| {
+                let dir = &emulator.roms_dir;
+                if ui
+                    .button("Ouvrir le dossier des jeux")
+                    .on_hover_text(dir.display().to_string())
+                    .clicked()
+                {
+                    self.report(library::open_folder(dir));
+                }
+                if ui.button("Réglages de l'émulateur").clicked() {
+                    self.tuning = Some(emulator);
+                }
+            });
         }
         ui.add_space(12.0);
 
@@ -1948,10 +2946,29 @@ impl App {
             return response;
         }
         let cover = Rect::from_min_size(rect.min, vec2(size.x, size.x * 1.5));
-        self.paint_cover(ui, cover, game);
-        if !game.installed {
-            ui.painter()
-                .rect_filled(cover, self.theme.rounding, Color32::from_black_alpha(150));
+        if let Some(share) = self.share(&game.found.id) {
+            self.paint_installing(ui, cover, game, share);
+            let mut strip = cover;
+            strip.min.y = cover.bottom() - 30.0;
+            let shade = Color32::from_black_alpha(170);
+            ui.painter().rect_filled(strip, self.theme.rounding, shade);
+            let (at, text) = (strip.center(), downloads::percent(share));
+            ui.painter().text(
+                at,
+                Align2::CENTER_CENTER,
+                text,
+                self.bold(1.0),
+                Color32::WHITE,
+            );
+        } else {
+            self.paint_cover(ui, cover, game);
+            if !game.installed {
+                ui.painter().rect_filled(
+                    cover,
+                    self.theme.rounding,
+                    Color32::from_black_alpha(150),
+                );
+            }
         }
         let stroke = if response.hovered() || response.has_focus() {
             Stroke::new(2.0, self.theme.accent)
@@ -1992,6 +3009,26 @@ impl App {
         if ui.button("Choisir les plateformes et les jeux").clicked() {
             self.page = Page::Setup;
         }
+        ui.horizontal(|ui| {
+            for (id, store, hint) in [
+                (
+                    "epic:",
+                    "Epic",
+                    "Ouvre la page de connexion d'Epic, pour jouer sans son launcher.",
+                ),
+                (
+                    "gog:",
+                    "GOG",
+                    "Ouvre la page de connexion de GOG, pour installer tes jeux sans GOG Galaxy.",
+                ),
+            ] {
+                let button = egui::Button::new(format!("Connecter mon compte {store}"));
+                let button = ui.add_enabled(self.job.is_none(), button);
+                if button.on_hover_text(hint).clicked() {
+                    self.start_job(ui.ctx(), id, epic::Task::Login);
+                }
+            }
+        });
 
         self.section(ui, "PENDANT UNE PARTIE");
         let mut minimize = !self.library.stay_open;
@@ -2048,6 +3085,9 @@ impl App {
                         let hint = "Aucun fichier n'est supprimé.";
                         if ui.button("Retirer").on_hover_text(hint).clicked() {
                             removed = Some(i);
+                        }
+                        if !exe.as_os_str().is_empty() && ui.button("Réglages").clicked() {
+                            app.tuning = Some(emulator.clone());
                         }
                         if let Some(site) = site
                             && ui.button("Télécharger").on_hover_text(site).clicked()
@@ -2226,8 +3266,12 @@ impl App {
     fn window_open(&self) -> bool {
         self.editing.is_some()
             || self.renaming.is_some()
+            || self.tuning.is_some()
+            || self.pad_game.is_some()
             || self.tidying.is_some()
             || self.dropping.is_some()
+            || self.stopping.is_some()
+            || self.job.as_ref().is_some_and(|j| j.login.is_some())
     }
 
     /// Touches valables partout, que la manette envoie aussi.
@@ -2254,6 +3298,7 @@ impl App {
             match &self.page {
                 Page::Game(id) => self.focus = Focus::Game(id.clone()),
                 // Des réglages non enregistrés seraient perdus.
+                Page::Downloads => {}
                 Page::Settings if self.draft == self.library.emulators => {}
                 _ => return,
             }
@@ -2488,6 +3533,7 @@ impl eframe::App for App {
         self.finish_detection();
         self.finish_moving(ctx);
         self.follow_games(ctx);
+        self.follow_job(ctx);
         // Fermer maintenant laisserait la bibliothèque sur les anciens chemins.
         if self.moving.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2496,9 +3542,42 @@ impl eframe::App for App {
                 self.messages.push(text.into());
             }
         }
+        if self.job.as_ref().is_some_and(|j| !j.can_stop)
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let text = "Désinstallation en cours : ferme Gamarium quand elle est finie.";
+            if !self.messages.iter().any(|m| m == text) {
+                self.messages.push(text.into());
+            }
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.capture.is_some() {
+            // La touche attendue ne doit rien faire d'autre dans la fenêtre.
+            self.pad.try_iter().for_each(drop);
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Text(_)
+                        | egui::Event::Key { pressed: true, .. }
+                        | egui::Event::PointerButton { pressed: true, .. }
+                )
+            });
+        }
+        if let Some(view) = &self.pad_view {
+            // Ici, un bouton de la manette se choisit, et la touche tapée est pour le jeu.
+            self.pad.try_iter().for_each(drop);
+            let typing = self.pad_game.is_some() && view.selected.is_some();
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    pressed, repeat, ..
+                } => !pressed || !typing && !repeat,
+                egui::Event::Text(_) => !typing,
+                _ => true,
+            });
+        }
         for key in self.pad.try_iter() {
             input
                 .events
@@ -2513,6 +3592,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        if let Some(job) = &self.job {
+            job.stop();
+        }
         if self.unsaved > 0 {
             self.save();
         }
@@ -2581,6 +3663,11 @@ impl eframe::App for App {
                         ui.ctx().request_repaint_after(wait);
                     }
                 }
+                Page::Downloads => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| self.downloads_page(ui));
+                }
                 Page::Settings => {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
@@ -2589,6 +3676,11 @@ impl eframe::App for App {
             });
         self.edit_window(ui.ctx());
         self.rename_window(ui.ctx());
+        self.install_window(ui.ctx());
+        self.stop_window(ui.ctx());
+        self.login_window(ui.ctx());
+        self.tuning_window(ui.ctx());
+        self.pad_window(ui.ctx());
         self.tidy_window(ui.ctx());
         self.drop_window(ui.ctx());
         self.typing = ui.ctx().text_edit_focused();
@@ -2596,6 +3688,26 @@ impl eframe::App for App {
             self.remove_game(&id);
         }
     }
+}
+
+/// Cadre d'une grande fenêtre.
+fn roomy(ctx: &egui::Context) -> Frame {
+    Frame::popup(&ctx.global_style()).inner_margin(24.0)
+}
+
+/// Largeur de la manette dessinée, réduite si la fenêtre n'a pas la place. `rest` : hauteur du
+/// titre, des choix et des boutons.
+fn pad_width(ui: &Ui, rest: f32) -> f32 {
+    let screen = ui.ctx().content_rect().size();
+    let by_height = (screen.y - rest) * padview::SIZE.x / padview::SIZE.y;
+    let room = by_height.max(620.0).min(screen.x - 80.0);
+    room.min(padview::SIZE.x)
+}
+
+/// Petit bouton d'une liste de choix.
+fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let button = egui::Button::new(label).selected(selected);
+    ui.add(button.min_size(vec2(38.0, 30.0))).clicked()
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use crate::emulation::is_switch_addon;
+use crate::padkeys::PadKeys;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -64,6 +65,9 @@ pub struct Game {
     /// Secondes de jeu comptées par Gamarium.
     #[serde(default)]
     pub counted: u64,
+    /// Touches envoyées par la manette pendant la partie. Jeux PC seulement.
+    #[serde(default, skip_serializing_if = "PadKeys::is_empty")]
+    pub pad_keys: PadKeys,
 }
 
 impl Game {
@@ -137,6 +141,10 @@ pub struct Library {
     pub stay_open: bool,
     /// Ne pas fermer Steam ou Epic après une partie.
     pub keep_launchers: bool,
+    /// Dernier dossier choisi pour installer un jeu Epic.
+    pub epic_dir: PathBuf,
+    /// Dernier dossier choisi pour installer un jeu GOG.
+    pub gog_dir: PathBuf,
     /// Plateformes que l'utilisateur ne veut pas voir.
     pub disabled: Vec<String>,
     /// Ordre des plateformes choisi en les faisant glisser.
@@ -253,6 +261,7 @@ impl Library {
                 custom_name: None,
                 last_played: None,
                 counted: 0,
+                pad_keys: PadKeys::default(),
             });
         }
     }
@@ -404,6 +413,7 @@ impl Library {
                         custom_cover: None,
                         custom_name: None,
                         counted: 0,
+                        pad_keys: PadKeys::default(),
                     });
                 }
             }
