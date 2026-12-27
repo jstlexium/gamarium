@@ -19,8 +19,13 @@
 - **Tout au même endroit** : jeux installés et non installés, favoris, recherche et tri.
 - **Installation sans quitter Gamarium** : Epic et GOG sans leur launcher, Steam et Riot avec leur launcher caché. Pause, reprise et courbes de débit.
 - **Affiches automatiques** : si un jeu n'en a pas, Gamarium la cherche en ligne.
-- **Temps de jeu** compté pour tous les jeux, même ceux d'émulateur, tant que Gamarium est ouvert.
-- **Comptes Steam** : « Jouer avec » un autre compte en un clic, parmi ceux dont Steam garde la connexion. Les comptes Riot aussi.
+- **Temps de jeu** compté tant que Gamarium est ouvert, même si tu lances le jeu ailleurs (sauf émulateurs).
+- **Carnet** : le calendrier de tes parties et le bilan du mois, à copier sur Discord.
+- **On joue à quoi ?** : une roulette choisit un jeu pour toi.
+- **Mes listes** : « À finir », « Entre potes »… Range tes jeux comme tu veux.
+- **Jeux gratuits** : les cadeaux Epic du moment et ceux qui arrivent.
+- **Place sur le disque** : la taille de chaque jeu, et un tri pour trouver les plus gros.
+- **Comptes Steam et Riot** : change de compte en un clic, parmi ceux dont le launcher garde la connexion.
 - **Émulateurs** : 12 préréglages, et les programmes déjà présents sur ton PC sont détectés. Qualité d'image et touches se règlent depuis Gamarium pour les plus courants.
 - **Manette pour les jeux PC** : chaque bouton peut envoyer une touche du clavier ou un clic. À éviter avec un jeu en ligne protégé par un anti-triche.
 - **Manette Xbox et clavier**, plein écran avec <kbd>F11</kbd>.
@@ -48,7 +53,7 @@ Tu préfères sans le hub ? Prends `Gamarium-Setup.exe` dans les [versions de Ga
 
 **Fournit-il des jeux, des ROM ou des BIOS ?** Non, aucun, et aucun lien vers eux.
 
-**Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Tes connexions Epic et GOG sont dans `%LOCALAPPDATA%\Gamarium` : ne partage jamais ce dossier. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB.
+**Où sont mes données ?** Sur ton PC, dans `%APPDATA%\Gamarium`. Tes connexions Epic et GOG sont dans `%LOCALAPPDATA%\Gamarium` : ne partage jamais ce dossier. Pour trouver une affiche manquante, le nom du jeu est envoyé à Steam, Epic ou Wikipédia. Pour un jeu DS ou 3DS, son code est envoyé à GameTDB. La liste des jeux gratuits est demandée à Epic, sans rien envoyer sur toi.
 
 ## Compiler
 

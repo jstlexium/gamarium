@@ -166,6 +166,10 @@ pub struct Stop {
 }
 
 impl Stop {
+    pub fn refuse(&self) {
+        self.asked.store(false, Ordering::SeqCst);
+    }
+
     pub fn asked(&self) -> bool {
         self.asked.load(Ordering::SeqCst)
     }
@@ -457,6 +461,8 @@ pub enum Task {
 
 pub enum Step {
     State(String),
+    /// L'arrêt demandé est impossible : le téléchargement continue.
+    Refused(String),
     Progress(Progress),
     /// Le joueur doit copier la page d'Epic. `expired` : le code copié ne marche plus.
     Login {

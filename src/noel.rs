@@ -24,7 +24,7 @@ fn layer(ctx: &Context) -> Painter {
 }
 
 /// Réglage Windows « Effets d'animation ».
-fn animations_enabled() -> bool {
+pub fn animations_enabled() -> bool {
     let mut enabled: i32 = 1;
     // SAFETY: cette action écrit un BOOL dans le pointeur fourni.
     unsafe {
@@ -56,7 +56,7 @@ fn random(i: usize, salt: f64) -> f64 {
 fn flake(i: usize, area: Rect, time: f64) -> Pos2 {
     let fall = f64::from(area.height()) + 12.0;
     let y = (random(i, 1.0) * fall + time * (18.0 + 42.0 * random(i, 2.0))).rem_euclid(fall) - 6.0;
-    let drift = (time * 0.7 + random(i, 3.0) * 6.28).sin() * 20.0;
+    let drift = (time * 0.7 + random(i, 3.0) * std::f64::consts::TAU).sin() * 20.0;
     let x = random(i, 4.0) * f64::from(area.width()) + drift;
     area.min + vec2(x as f32, y as f32)
 }

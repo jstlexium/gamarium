@@ -354,7 +354,19 @@ fn saved_accounts(users: &str, current: &str) -> Option<Vec<Account>> {
 }
 
 /// Choisit le compte que Steam ouvrira. Steam doit être fermé : il réécrit ces réglages.
+/// `login` vide : Steam montrera ses comptes et le bouton pour en ajouter un.
 pub fn set_steam_account(login: &str) -> Result<(), String> {
+    let key = rewrite_steam_users(|users| auto_login(users, login))?;
+    key.set_value("AutoLoginUser", &login)
+        .map_err(|e| format!("Changement de compte Steam : {e}"))
+}
+
+/// Retire un compte de la liste de Steam, qui doit être fermé. Ses jeux et sauvegardes restent.
+pub fn forget_steam_account(login: &str) -> Result<(), String> {
+    rewrite_steam_users(|users| without_user(users, login)).map(|_| ())
+}
+
+fn rewrite_steam_users(change: impl Fn(&str) -> Option<String>) -> Result<RegKey, String> {
     let error = |e: io::Error| format!("Changement de compte Steam : {e}");
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(STEAM_KEY)
@@ -362,16 +374,47 @@ pub fn set_steam_account(login: &str) -> Result<(), String> {
     let root: String = key.get_value("SteamPath").map_err(error)?;
     let file = Path::new(&root).join(LOGIN_USERS);
     let text = fs::read_to_string(&file).map_err(error)?;
-    let text = auto_login(&text, login).ok_or("Ce compte n'est plus enregistré dans Steam.")?;
+    let text = change(&text).ok_or("Ce compte n'est plus enregistré dans Steam.")?;
     let partial = file.with_extension("vdf.tmp");
     fs::write(&partial, text).map_err(error)?;
     fs::rename(&partial, &file).map_err(error)?;
-    key.set_value("AutoLoginUser", &login).map_err(error)
+    Ok(key)
 }
 
-/// Marque `login` comme compte automatique, et lui seul. Le reste du fichier ne change pas.
+/// Enlève le bloc de `login`. Le reste du fichier ne change pas.
+fn without_user(users: &str, login: &str) -> Option<String> {
+    let (mut kept, mut block) = (String::new(), String::new());
+    let (mut depth, mut mine, mut found) = (0, false, false);
+    for line in users.split_inclusive('\n') {
+        block += line;
+        match line.trim() {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            text => {
+                let parts: Vec<&str> = text.split('"').collect();
+                mine |= matches!(parts[..], [_, "AccountName", _, value, _] if value.eq_ignore_ascii_case(login));
+                // Nom d'un bloc : son contenu suit.
+                if depth < 2 {
+                    continue;
+                }
+            }
+        }
+        if depth < 2 {
+            if !mine {
+                kept += &block;
+            }
+            found |= mine;
+            mine = false;
+            block.clear();
+        }
+    }
+    found.then(|| kept + &block)
+}
+
+/// Marque `login` comme compte automatique, et lui seul. Vide : aucun compte ne l'est.
+/// Le reste du fichier ne change pas.
 fn auto_login(users: &str, login: &str) -> Option<String> {
-    let (mut mine, mut found) = (false, false);
+    let (mut mine, mut found) = (false, login.is_empty());
     let lines: Vec<String> = users
         .split('\n')
         .map(|line| {
@@ -1263,6 +1306,16 @@ pub fn set_riot_account(dir: &Path, login: &str) -> Result<(), String> {
     })
 }
 
+/// Efface une connexion mise de côté. Le compte ouvert n'est pas touché.
+pub fn forget_riot_account(dir: &Path, login: &str) -> Result<(), String> {
+    let saved = dir.join(RIOT_SAVED).join(login);
+    // Vide, `login` désignerait tous les comptes.
+    if login.is_empty() || !saved.join(RIOT_SETTINGS).is_file() {
+        return Err("Ce compte Riot n'est plus enregistré.".into());
+    }
+    fs::remove_dir_all(saved).map_err(|e| format!("Retrait du compte Riot : {e}"))
+}
+
 /// Un élément absent de `from` ne touche pas à celui de `to`.
 fn move_riot(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
@@ -1718,5 +1771,30 @@ mod tests {
         };
         assert_eq!((auto("1"), auto("2")), (Some("0"), Some("1")));
         assert!(auto_login(users, "absent").is_none());
+        let none = auto_login(users, "").unwrap();
+        assert!(!none.contains("\"AutoLogin\"\t\t\"1\""));
+        assert_eq!(auto_login(&none, "un").unwrap(), users);
+
+        let left = without_user(users, "DEUX").unwrap();
+        let start = users.find("\t\"2\"").unwrap();
+        let end = users.find("\t\"3\"").unwrap();
+        assert_eq!(left, format!("{}{}", &users[..start], &users[end..]));
+        assert!(without_user(users, "absent").is_none());
+    }
+
+    #[test]
+    fn riot_account_is_forgotten_alone() {
+        let dir = test_dir("oubli-riot");
+        for login in ["a", "b"] {
+            let saved = dir.join(RIOT_SAVED).join(login);
+            fs::create_dir_all(&saved).unwrap();
+            fs::write(saved.join(RIOT_SETTINGS), "").unwrap();
+        }
+        assert!(forget_riot_account(&dir, "").is_err());
+        assert!(forget_riot_account(&dir, "absent").is_err());
+        forget_riot_account(&dir, "a").unwrap();
+        assert!(!dir.join(RIOT_SAVED).join("a").exists());
+        assert!(dir.join(RIOT_SAVED).join("b").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

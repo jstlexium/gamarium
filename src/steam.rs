@@ -19,6 +19,8 @@ const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const STALLED: Duration = Duration::from_secs(45);
 /// Une fiche mise de côté : Steam oublie le jeu, mais garde ce qui est déjà téléchargé.
 const PARKED: &str = "acf.gamarium";
+/// Steam remplace sa fiche en l'écrivant : elle peut manquer un instant.
+const GONE: Duration = Duration::from_secs(5);
 const FULLY_INSTALLED: u64 = 4;
 const UPDATE_REQUIRED: u64 = 2;
 
@@ -161,7 +163,7 @@ pub fn install(
     state("Préparation…");
     let exe = stores::launcher_exe("Steam").ok_or("Steam est introuvable.")?;
     // Steam ne lit les fiches qu'en s'ouvrant.
-    let was_open = session::close_steam("installer un jeu")?;
+    let was_open = session::close_steam("d'installer un jeu")?;
     let open = || {
         library::launch(&Launch::Exe {
             dir: exe.parent().unwrap_or(&exe).into(),
@@ -185,6 +187,7 @@ pub fn install(
     let mut steam = None;
     let mut last = [0.0; 3];
     let (mut seen, mut moved, mut tick) = (Instant::now(), Instant::now(), Instant::now());
+    let mut listed = Instant::now();
     loop {
         thread::sleep(TICK);
         let now = read(&file);
@@ -192,9 +195,10 @@ pub fn install(
             break;
         }
         if stop.asked() {
-            // Un jeu Steam ouvert empêche l'arrêt : on réessaie jusqu'à sa fin.
-            if let Err(e) = session::close_steam("arrêter le téléchargement") {
-                state(&e);
+            // Un jeu Steam ouvert empêche l'arrêt : le téléchargement continue.
+            if let Err(e) = session::close_steam("d'arrêter le téléchargement") {
+                stop.refuse();
+                send(Step::Refused(e));
                 continue;
             }
             // Fini pendant la fermeture : il n'y a plus rien à mettre de côté.
@@ -205,8 +209,12 @@ pub fn install(
             return if was_open { open() } else { Ok(()) };
         }
         let Some(now) = now else {
+            if listed.elapsed() < GONE {
+                continue;
+            }
             return Err("Steam a retiré ce jeu : vérifie qu'il est bien sur ton compte.".into());
         };
+        listed = Instant::now();
         let Some((id, io)) = session::steam_io(&name) else {
             if seen.elapsed() > OPEN_LIMIT {
                 let text =
@@ -250,7 +258,7 @@ pub fn install(
     }
     if !was_open {
         // Échec sans gravité : Steam reste ouvert.
-        let _ = session::close_steam("finir l'installation");
+        let _ = session::close_steam("de finir l'installation");
     }
     Ok(())
 }

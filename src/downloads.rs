@@ -21,7 +21,7 @@ enum Mark {
 
 impl App {
     pub fn transfers(&self) -> impl Iterator<Item = &epic::Job> {
-        let jobs = [&self.job, &self.paused].into_iter().flatten();
+        let jobs = self.job.iter().chain(&self.paused);
         jobs.filter(|j| j.is_download())
     }
 
@@ -245,7 +245,7 @@ impl App {
         if cancel && matches!(task, epic::Task::Install(_)) {
             self.stopping = Some(id.into());
         } else if cancel && !running {
-            self.paused = None;
+            self.paused.retain(|p| p.id != id);
         } else if toggle && !running {
             self.start_job(ui.ctx(), id, task);
         } else if (cancel || toggle)

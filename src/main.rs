@@ -5,7 +5,9 @@ mod covers;
 mod downloads;
 mod emulation;
 mod epic;
+mod gifts;
 mod gog;
+mod journal;
 mod library;
 mod mapping;
 mod noel;
@@ -14,6 +16,7 @@ mod padkeys;
 mod padview;
 mod riot;
 mod rom_icon;
+mod roulette;
 mod session;
 mod steam;
 mod stores;
@@ -28,6 +31,7 @@ use eframe::egui::{
 };
 use emulation::Preset;
 use library::{Emulator, Found, Game, Launch, Library, MANUAL, Scan, Sort};
+use roulette::{Pool, Roulette};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -56,24 +60,31 @@ const ROW_HEIGHT: f32 = 32.0;
 const EMULATOR_WIDTH: f32 = 720.0;
 const FIELD_WIDTH: f32 = 420.0;
 const FIELD_HEIGHT: f32 = 34.0;
+const BUTTON_HEIGHT: f32 = 38.0;
+/// Secondes du fondu à l'arrivée sur une page.
+const FADE: f64 = 0.18;
 /// Délai pendant lequel « Jouer » reste bloqué si le jeu n'est pas encore apparu.
 const LAUNCHING: Duration = Duration::from_secs(30);
 /// Secondes laissées au second clic d'un double-clic sur une affiche.
 const DOUBLE_CLICK: f64 = 0.4;
 const SECTIONS: [&str; 3] = ["FAVORIS", "TOUS LES JEUX", "JEUX NON INSTALLÉS"];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Show {
     All,
     Hidden,
+    /// Une liste du joueur.
+    List(String),
 }
 
-/// Partie lancée depuis Gamarium.
+/// Partie en cours, lancée depuis Gamarium ou non.
 struct Playing {
     id: String,
     events: Receiver<session::Event>,
     quit: Sender<()>,
     started: bool,
+    /// Heure d'apparition du jeu.
+    at: u64,
     /// Lancement accepté par Windows. Avant, Steam ou Riot change peut-être de compte.
     opened: Option<Instant>,
 }
@@ -91,6 +102,9 @@ enum Page {
     Library,
     Game(String),
     Downloads,
+    Gifts,
+    Journal,
+    Roulette,
     Settings,
 }
 
@@ -101,6 +115,8 @@ enum Line {
     Title(&'static str),
     /// Indice de la plateforme.
     Source(usize),
+    /// Indice de la liste du joueur.
+    List(usize),
     /// Accès aux jeux masqués.
     Hidden,
     Header(usize),
@@ -129,10 +145,20 @@ struct App {
     /// Images cherchées en ligne après l'analyse.
     images: Option<Receiver<Vec<Scan>>>,
     playing: Vec<Playing>,
+    /// Jeux qui viennent de s'ouvrir, même hors de Gamarium.
+    seen: Receiver<String>,
+    /// Place prise par chaque jeu, mesurée après l'analyse.
+    sizes: Option<Receiver<HashMap<String, u64>>>,
+    /// Jeux offerts par Epic, demande en cours et heure de la dernière.
+    gifts: Vec<gifts::Gift>,
+    gifts_coming: Option<Receiver<Vec<gifts::Gift>>>,
+    gifts_asked: Option<Instant>,
     /// Installation ou désinstallation en cours, Epic, Steam, Riot ou GOG.
     job: Option<epic::Job>,
-    /// Téléchargement arrêté par « Pause ».
-    paused: Option<epic::Job>,
+    /// Téléchargements arrêtés par « Pause ».
+    paused: Vec<epic::Job>,
+    /// Fermeture demandée : Gamarium attend que Steam ou Riot ait arrêté son téléchargement.
+    closing: bool,
     /// Dossiers des installations Epic pas finies, par jeu.
     partials: HashMap<String, PathBuf>,
     /// Jeux GOG installés par Gamarium.
@@ -145,6 +171,8 @@ struct App {
     unsaved: u64,
     /// Comptes Steam et Riot connectés sur ce PC.
     accounts: Vec<stores::Account>,
+    /// Changement de compte en cours : début des identifiants des jeux, et sa fin.
+    switching: Option<(&'static str, Receiver<Result<(), String>>)>,
     pad: Receiver<egui::Key>,
     focus: Focus,
     /// Un champ de texte avait la saisie à l'image précédente.
@@ -154,11 +182,19 @@ struct App {
     /// Émulateurs dont le retrait attend une confirmation.
     dropping: Option<String>,
     page: Page,
+    /// Page affichée à l'image d'avant, et heure de son arrivée.
+    shown: (Page, f64),
+    roulette: Option<Roulette>,
+    /// Année et mois ouverts dans le carnet.
+    month: (i32, u32),
+    /// Capture demandée par « Copier l'image », et zone à garder.
+    snapshot: Option<(Receiver<std::sync::Arc<egui::ColorImage>>, Rect)>,
+    copied_at: f64,
     search: String,
     show: Show,
     source: Option<String>,
     messages: Vec<String>,
-    /// Copie de travail des émulateurs, appliquée par « Enregistrer ».
+    /// Copie de travail des émulateurs, appliquée par « Enregistrer », gardée d'une page à l'autre.
     draft: Vec<Emulator>,
     /// Émulateur de `draft` dont les réglages sont dépliés.
     open_emulator: Option<usize>,
@@ -172,6 +208,8 @@ struct App {
     editing: Option<Found>,
     /// Identifiant du jeu renommé et nom en cours de saisie.
     renaming: Option<(String, String)>,
+    /// Jeu dont on choisit les listes, et nom de la nouvelle liste.
+    listing: Option<(String, String)>,
     /// Jeu à installer (identifiant, nom) et dossier proposé.
     installing: Option<(String, String, PathBuf)>,
     /// Émulateur dont la fenêtre de réglages est ouverte.
@@ -308,14 +346,24 @@ impl App {
             scan: None,
             images: None,
             playing: Vec::new(),
+            seen: {
+                let ctx = ctx.clone();
+                session::listen(move || ctx.request_repaint())
+            },
+            sizes: None,
+            gifts: Vec::new(),
+            gifts_coming: None,
+            gifts_asked: None,
             job: None,
-            paused: None,
+            paused: Vec::new(),
+            closing: false,
             partials: epic::partials(),
             gog: gog::installed().into_keys().collect(),
             stopping: None,
             finished: Vec::new(),
             unsaved: 0,
             accounts: Vec::new(),
+            switching: None,
             pad: {
                 padkeys::listen();
                 pad::listen(ctx.clone())
@@ -324,7 +372,12 @@ impl App {
             typing: false,
             opened_at: f64::NEG_INFINITY,
             dropping: None,
+            shown: (page.clone(), f64::NEG_INFINITY),
             page,
+            roulette: None,
+            month: journal::today().month(),
+            snapshot: None,
+            copied_at: f64::NEG_INFINITY,
             launchers,
             search: String::new(),
             show: Show::All,
@@ -345,6 +398,7 @@ impl App {
                 .map(|icon| ctx.load_texture("Discord", icon, Default::default())),
             editing: None,
             renaming: None,
+            listing: None,
             installing: None,
             tuning: None,
             tuning_custom: false,
@@ -357,8 +411,10 @@ impl App {
             moving: None,
             removing: None,
         };
+        app.draft = app.library.emulators.clone();
         app.load_theme(ctx);
         app.start_scan(ctx);
+        app.refresh_gifts(ctx);
         Ok(app)
     }
 
@@ -438,7 +494,7 @@ impl App {
         self.images = None;
     }
 
-    fn finish_scan(&mut self) {
+    fn finish_scan(&mut self, ctx: &egui::Context) {
         let Some(receiver) = &self.scan else { return };
         match receiver.try_recv() {
             Ok(scans) => {
@@ -449,11 +505,49 @@ impl App {
                 }
                 self.accounts = stores::accounts();
                 self.save();
+                self.follow_places(ctx);
             }
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => self.messages.push("L'analyse a échoué.".into()),
         }
         self.scan = None;
+    }
+
+    /// Guette l'ouverture des jeux installés, et mesure leur place.
+    fn follow_places(&mut self, ctx: &egui::Context) {
+        /// Wallpaper Engine tourne en permanence : ce n'est pas une partie.
+        const ALWAYS_OPEN: &str = "steam:431960";
+        let places = self.library.places();
+        // Un émulateur ouvert à la main ne dit pas à quel jeu il joue.
+        let watched = places.iter();
+        let watched = watched.filter(|(id, _)| !id.starts_with("rom:") && id != ALWAYS_OPEN);
+        session::watch(watched.cloned().collect());
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let sizes = places.into_iter();
+            let sizes = sizes.filter_map(|(id, place)| Some((id, library::size(&place)?)));
+            let _ = sender.send(sizes.collect());
+            ctx.request_repaint();
+        });
+        self.sizes = Some(receiver);
+    }
+
+    fn finish_sizes(&mut self) {
+        let Some(result) = self.sizes.as_ref().map(|r| r.try_recv()) else {
+            return;
+        };
+        match result {
+            Ok(mut sizes) => {
+                for game in &mut self.library.games {
+                    game.size = sizes.remove(&game.found.id);
+                }
+                self.save();
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        self.sizes = None;
     }
 
     fn start_detection(&mut self, ctx: &egui::Context) {
@@ -498,6 +592,10 @@ impl App {
         if self.play_state(id).is_some() {
             return;
         }
+        if self.switches(id) {
+            let text = "Changement de compte en cours : attends la fin.";
+            return self.messages.push(text.into());
+        }
         let close_launcher = !self.library.keep_launchers;
         let stay_open = self.library.stay_open;
         let Some(game) = self.game_mut(id).filter(|g| g.installed) else {
@@ -513,14 +611,91 @@ impl App {
             wake.request_repaint();
         });
         self.playing.retain(|p| p.id != id);
+        // Un émulateur ne dit pas à quel jeu il joue : son temps ne va qu'au dernier lancé.
+        let emulator = |id: &str| {
+            let games = &self.library.games;
+            let game = games.iter().find(|g| g.is_rom() && g.found.id == id)?;
+            match &game.found.launch {
+                Launch::Exe { path, .. } => Some(path.clone()),
+                Launch::Uri(_) => None,
+            }
+        };
+        if let Some(exe) = emulator(id) {
+            self.playing
+                .retain(|p| emulator(&p.id).as_ref() != Some(&exe));
+        }
         self.playing.push(Playing {
             id: id.into(),
             events,
             quit,
             started: false,
+            at: 0,
             opened: None,
         });
         self.follow_pad_keys();
+    }
+
+    /// Jeux ouverts hors de Gamarium, ou déjà ouverts quand il a démarré.
+    fn join_games(&mut self, ctx: &egui::Context) {
+        while let Ok(id) = self.seen.try_recv() {
+            // Une installation ouvre parfois un programme du jeu.
+            let known = self.playing.iter().any(|p| p.id == id)
+                || self.job.as_ref().is_some_and(|j| j.id == id);
+            let game = self.library.games.iter().find(|g| g.found.id == id);
+            let Some(game) = game.filter(|g| g.installed && !known) else {
+                continue;
+            };
+            let wake = ctx.clone();
+            let (events, quit) = session::join(&game.found, move |_| wake.request_repaint());
+            self.playing.push(Playing {
+                id,
+                events,
+                quit,
+                started: false,
+                at: 0,
+                opened: Some(Instant::now()),
+            });
+            self.follow_pad_keys();
+        }
+    }
+
+    /// Le launcher de ce jeu change de compte.
+    fn switches(&self, id: &str) -> bool {
+        let switching = self.switching.as_ref();
+        switching.is_some_and(|(games, _)| id.starts_with(games))
+    }
+
+    /// `change` : `session::switch_account` ou `session::forget_account`.
+    fn change_account(
+        &mut self,
+        ctx: &egui::Context,
+        games: &'static str,
+        login: String,
+        change: fn(&str, &str) -> Result<(), String>,
+    ) {
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(change(games, &login));
+            ctx.request_repaint();
+        });
+        self.switching = Some((games, receiver));
+    }
+
+    fn finish_switch(&mut self) {
+        let Some((_, receiver)) = &self.switching else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => self.report(result),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.messages
+                    .push("Le changement de compte a échoué.".into());
+            }
+        }
+        self.switching = None;
+        self.accounts = stores::accounts();
     }
 
     /// La manette suit la dernière partie lancée qui a des touches.
@@ -569,6 +744,10 @@ impl App {
                     }
                     Ok(session::Event::Started) => {
                         p.started = true;
+                        p.at = library::now();
+                        if let Some(game) = self.game_mut(&p.id) {
+                            game.last_played = Some(p.at);
+                        }
                         // Un nouveau compte Riot n'est connu qu'une fois connecté.
                         self.accounts = stores::accounts();
                     }
@@ -578,6 +757,7 @@ impl App {
                     Ok(session::Event::Played(time)) => {
                         if let Some(game) = self.game_mut(&p.id) {
                             game.counted += time.as_secs();
+                            journal::add(&mut game.sessions, p.at, time.as_secs());
                             self.unsaved += time.as_secs();
                         }
                     }
@@ -606,8 +786,8 @@ impl App {
             return self.messages.push(text.into());
         }
         let ctx = ctx.clone();
-        let before = self.paused.take_if(|p| p.id == id);
-        let before = before.and_then(|p| p.progress);
+        let before = self.paused.iter().position(|p| p.id == id);
+        let before = before.and_then(|i| self.paused.remove(i).progress);
         let wake = move || ctx.request_repaint();
         self.job = Some(epic::Job::start(id, task, before, wake));
     }
@@ -622,6 +802,10 @@ impl App {
                     if job.login.take().is_some() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
+                }
+                Ok(epic::Step::Refused(why)) => {
+                    (job.paused, job.discard, self.closing) = (false, false, false);
+                    self.messages.push(why);
                 }
                 Ok(epic::Step::Progress(progress)) => {
                     job.progress = Some(progress);
@@ -641,7 +825,7 @@ impl App {
             return self.start_job(ctx, &id, epic::Task::Discard);
         }
         if job.paused {
-            self.paused = self.job.take();
+            self.paused.extend(self.job.take());
             return;
         }
         if message.is_none() && job.is_download() {
@@ -773,7 +957,7 @@ impl App {
         } else if discard {
             self.start_job(ctx, &id, epic::Task::Discard);
         } else if keep {
-            self.paused = None;
+            self.paused.retain(|p| p.id != id);
         } else if !cancel && !modal.should_close() {
             self.stopping = Some(id);
         }
@@ -1036,7 +1220,7 @@ impl App {
             ui.label(RichText::new("Dossier de tous mes jeux").font(self.bold(1.1)));
             ui.colored_label(
                 self.theme.weak(),
-                "Mets tout dedans, puis clique sur « Réorganiser » : \
+                "Mets tout dedans, puis choisis « Réorganiser » dans « ⋯ » : \
                  chaque jeu va dans le dossier de sa console.",
             );
             ui.horizontal(|ui| {
@@ -1046,24 +1230,26 @@ impl App {
                     self.library.games_root = picked;
                     self.save();
                 }
-                if ui.button("Ouvrir").clicked() {
-                    let result = create_dir(&root).and_then(|()| library::open_folder(&root));
-                    self.report(result);
-                }
+                let saved = !draft.is_empty() && draft == self.library.emulators;
+                let ready = saved && self.scan.is_none() && self.moving.is_none();
+                more(ui, FIELD_HEIGHT, |ui| {
+                    let button = egui::Button::new("Réorganiser mes dossiers de jeux");
+                    if ui
+                        .add_enabled(ready, button)
+                        .on_hover_text("Montre d'abord ce qui va bouger. Rien n'est supprimé.")
+                        .on_disabled_hover_text("Ajoute un émulateur et enregistre d'abord.")
+                        .clicked()
+                    {
+                        self.plan_tidy();
+                    }
+                    if ui.button("Ouvrir le dossier").clicked() {
+                        let result = create_dir(&root).and_then(|()| library::open_folder(&root));
+                        self.report(result);
+                    }
+                });
             });
             if self.moving.is_some() {
                 ui.label("Réorganisation en cours, laisse Gamarium ouvert…");
-                return;
-            }
-            let saved = !draft.is_empty() && draft == self.library.emulators;
-            let button = egui::Button::new("Réorganiser mes dossiers de jeux");
-            if ui
-                .add_enabled(saved && self.scan.is_none(), button)
-                .on_hover_text("Montre d'abord ce qui va bouger. Rien n'est supprimé.")
-                .on_disabled_hover_text("Ajoute un émulateur et enregistre d'abord.")
-                .clicked()
-            {
-                self.plan_tidy();
             }
         });
     }
@@ -1156,6 +1342,90 @@ impl App {
             }
         } else if !cancel && !modal.should_close() {
             self.renaming = Some((id, name));
+        }
+    }
+
+    /// Listes d'un jeu. Une liste sans jeu disparaît.
+    fn lists_window(&mut self, ctx: &egui::Context) {
+        let Some((id, mut new)) = self.listing.take() else {
+            return;
+        };
+        let Some(game) = self.library.games.iter().find(|g| g.found.id == id) else {
+            return;
+        };
+        let title = format!("Listes de {}", game.name());
+        let mut lists = self.library.lists();
+        // Celles d'un jeu masqué ne sont pas dans le menu.
+        for list in &game.lists {
+            if !lists
+                .iter()
+                .any(|(l, _)| banners::plain(l) == banners::plain(list))
+            {
+                lists.push((list.clone(), 0));
+            }
+        }
+        let mut choices: Vec<_> = lists
+            .into_iter()
+            .map(|(list, _)| (game.in_list(&list), list))
+            .collect();
+        let (mut changed, mut done) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("listes")).show(ctx, |ui| {
+            ui.set_width(FIELD_WIDTH);
+            let title = RichText::new(title).font(self.bold(1.4));
+            ui.add(egui::Label::new(title).truncate());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for (on, list) in &mut choices {
+                        changed |= ui.checkbox(on, list.as_str()).changed();
+                    }
+                });
+            ui.add_space(4.0);
+            let mut add = false;
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut new)
+                        .hint_text("Nouvelle liste : À finir, Entre potes…")
+                        .char_limit(40)
+                        .desired_width(FIELD_WIDTH - 100.0),
+                );
+                add = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                add |= ui.button("Ajouter").clicked();
+            });
+            if add && !new.trim().is_empty() {
+                choices.push((true, new.trim().into()));
+                new.clear();
+                changed = true;
+            }
+            ui.add_space(8.0);
+            done = ui.add(self.accent_button("Terminé")).clicked();
+        });
+        if changed && let Some(game) = self.game_mut(&id) {
+            for (on, list) in &choices {
+                game.set_list(list, *on);
+            }
+            self.save();
+        }
+        if !done && !modal.should_close() {
+            self.listing = Some((id, new));
+        }
+    }
+
+    fn delete_list(&mut self, list: &str) {
+        let answer = rfd::MessageDialog::new()
+            .set_title("Supprimer la liste")
+            .set_description(format!(
+                "Supprimer la liste « {list} » ?\n\nLes jeux restent dans Gamarium."
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            for game in &mut self.library.games {
+                game.set_list(list, false);
+            }
+            self.save();
+            self.show = Show::All;
         }
     }
 
@@ -1368,16 +1638,17 @@ impl App {
                     result = Some(mapping.switch(emulator, pad));
                 }
             }
-            if ui.button("Touches par défaut").clicked() {
-                result = Some(mapping.set_defaults(emulator, current));
-            }
-            // Toujours là, sinon les boutons bougent sous la souris au premier changement.
-            let button = egui::Button::new("Remettre mes touches d'avant");
-            let hint = "Celles d'avant le premier changement fait par Gamarium.";
-            let button = ui.add_enabled(mapping.has_before(), button);
-            if button.on_hover_text(hint).clicked() {
-                result = Some(mapping.restore(emulator));
-            }
+            more(ui, 34.0, |ui| {
+                if ui.button("Touches par défaut").clicked() {
+                    result = Some(mapping.set_defaults(emulator, current));
+                }
+                let button = egui::Button::new("Remettre mes touches d'avant");
+                let hint = "Celles d'avant le premier changement fait par Gamarium.";
+                let button = ui.add_enabled(mapping.has_before(), button);
+                if button.on_hover_text(hint).clicked() {
+                    result = Some(mapping.restore(emulator));
+                }
+            });
         });
         ui.add_space(8.0);
         result
@@ -1525,7 +1796,7 @@ impl App {
                 self.draw_pad(ui, &mut view, |_| true, label, whole);
                 let typed = view.typed();
                 let notes = [
-                    "Marche quand tu lances le jeu depuis Gamarium. Si le jeu lit déjà la manette, il reçoit les deux : enlève ce bouton dans ses options.",
+                    "Marche quand Gamarium est ouvert et le jeu devant. Si le jeu lit déjà la manette, il reçoit les deux : enlève ce bouton dans ses options.",
                     "Jeu en ligne avec anti-triche : des touches envoyées par un programme peuvent être mal vues, à tes risques.",
                 ];
                     self.choices(ui, &mut view, |_| true, &notes, |ui, input| {
@@ -1587,7 +1858,7 @@ impl App {
                 ui.horizontal(|ui| {
                     close = ui.add(self.accent_button("Fermer")).clicked();
                     let button = egui::Button::new("Tout effacer").min_size(vec2(0.0, 38.0));
-                    if ui.add_enabled(!before.is_empty(), button).clicked() {
+                    if !before.is_empty() && ui.add(button).clicked() {
                         keys = Default::default();
                     }
                 });
@@ -1676,20 +1947,22 @@ impl App {
         let mut visible: Vec<usize> = (0..games.len())
             .filter(|&i| {
                 let g = &games[i];
-                (match self.show {
+                (match &self.show {
                     Show::All => library.shown(g),
                     Show::Hidden => g.hidden && library.enabled(&g.source),
+                    Show::List(list) => library.shown(g) && g.in_list(list),
                 }) && self.source.as_ref().is_none_or(|s| *s == g.source)
                     && banners::key(g.name()).contains(&search)
             })
             .collect();
         visible.sort_by_cached_key(|&i| {
             let g = &games[i];
-            let name = g.name().to_lowercase();
+            let name = banners::plain(g.name());
             let (recent, source) = match library.sort {
                 Sort::Name => (0, None),
                 Sort::Recent => (u64::MAX - g.last_played.unwrap_or(0), None),
                 Sort::Played => (u64::MAX - g.playtime().unwrap_or(0), None),
+                Sort::Size => (u64::MAX - g.size.unwrap_or(0), None),
                 Sort::Source => (0, Some(library.rank(&g.source))),
             };
             // Les jeux installés d'abord.
@@ -1995,6 +2268,11 @@ impl App {
                 lines.extend(group.map(Line::Source));
             }
         }
+        let lists = self.library.lists();
+        if !lists.is_empty() {
+            lines.push(Line::Title("MES LISTES"));
+            lines.extend((0..lists.len()).map(Line::List));
+        }
         if hidden > 0 {
             lines.push(Line::Hidden);
         }
@@ -2007,7 +2285,13 @@ impl App {
                 lines.extend(games.iter().copied().map(Line::Game));
             }
         }
-        let footer = 3.0 * ROW_HEIGHT + 24.0;
+        // Rien à suivre : la ligne disparaît.
+        let downloads = self.page == Page::Downloads
+            || !self.finished.is_empty()
+            || self.transfers().next().is_some();
+        let gifts = self.open_gifts();
+        let rows = 3 + usize::from(downloads) + usize::from(gifts > 0);
+        let footer = rows as f32 * (ROW_HEIGHT + 2.0) + 18.0;
         let height = (ui.available_height() - footer).max(ROW_HEIGHT);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -2057,6 +2341,29 @@ impl App {
                             }
                             continue;
                         }
+                        Line::List(i) => {
+                            let (list, n) = &lists[i];
+                            let active = on_library
+                                && matches!(&self.show, Show::List(l) if banners::plain(l) == banners::plain(list));
+                            // Icône du dernier jeu lancé de la liste.
+                            let games = self.library.games.iter();
+                            let games = games.filter(|g| self.library.shown(g) && g.in_list(list));
+                            let last = games.max_by_key(|g| g.last_played);
+                            let icon = last.and_then(|g| g.found.icon.clone());
+                            let icon = self.small_icon(ui, icon);
+                            let row = self.row(ui, active, icon, list, &n.to_string());
+                            row.context_menu(|ui| {
+                                if ui.button("Supprimer la liste").clicked() {
+                                    self.delete_list(list);
+                                }
+                            });
+                            if row.clicked() {
+                                self.show = Show::List(list.clone());
+                                self.source = None;
+                                self.page = Page::Library;
+                            }
+                            continue;
+                        }
                         Line::Hidden => {
                             let active = on_library && self.show == Show::Hidden;
                             let n = hidden.to_string();
@@ -2072,18 +2379,25 @@ impl App {
                     let icon = self.small_icon(ui, game.found.icon.clone());
                     let id = game.found.id.clone();
                     let active = matches!(&self.page, Page::Game(open) if *open == id);
+                    // Ce qui décide de l'ordre est écrit à droite.
+                    let meta = match self.library.sort {
+                        Sort::Size => game.size.map(size_text),
+                        Sort::Played => game.playtime().filter(|m| *m > 0).map(duration),
+                        _ => None,
+                    };
+                    let meta = meta.unwrap_or_default();
                     // Le menu ouvert reste sur son jeu si la liste change.
                     let row = ui.push_id(&id, |ui| {
                         if !game.installed {
                             ui.multiply_opacity(0.55);
                         }
-                        self.row(ui, active, icon, game.name(), "")
+                        self.row(ui, active, icon, game.name(), &meta)
                     });
                     let row = row.inner;
                     row.context_menu(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.spacing_mut().button_padding.x = 10.0;
-                        self.game_actions(ui, &id, &game, ROW_HEIGHT);
+                        self.game_actions(ui, &id, &game, true);
                     });
                     if row.double_clicked() {
                         self.play(ui.ctx(), &id, None);
@@ -2094,7 +2408,21 @@ impl App {
             });
         ui.add_space(6.0);
         ui.separator();
-        self.downloads_row(ui);
+        if downloads {
+            self.downloads_row(ui);
+        }
+        if gifts > 0 {
+            self.gifts_row(ui, gifts);
+        }
+        let active = self.page == Page::Journal;
+        if self
+            .row(ui, active, RowIcon::Glyph("▦"), "Carnet", "")
+            .clicked()
+            && !active
+        {
+            self.month = journal::today().month();
+            self.page = Page::Journal;
+        }
         let icon = RowIcon::Image(self.discord.clone());
         if self
             .row(ui, false, icon, "Rejoindre le Discord", "")
@@ -2105,7 +2433,6 @@ impl App {
         let active = self.page == Page::Settings;
         let row = self.row(ui, active, RowIcon::Glyph("⚙"), "Réglages", "");
         if row.clicked() && !active {
-            self.draft = self.library.emulators.clone();
             self.open_emulator = None;
             self.page = Page::Settings;
             self.start_detection(ui.ctx());
@@ -2317,7 +2644,7 @@ impl App {
                 game.installed && self.library.enabled(&game.source)
             })
             .collect();
-        games.sort_by_cached_key(|&i| self.library.games[i].name().to_lowercase());
+        games.sort_by_cached_key(|&i| banners::plain(self.library.games[i].name()));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -2326,13 +2653,13 @@ impl App {
                     .color(self.theme.weak()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (label, hidden) in [("Tout décocher", true), ("Tout cocher", false)] {
-                    if ui.button(label).clicked() {
-                        for &i in &games {
-                            self.library.games[i].hidden = hidden;
-                        }
-                        changed = true;
+                let all = games.iter().all(|&i| !self.library.games[i].hidden);
+                let label = if all { "Tout décocher" } else { "Tout cocher" };
+                if ui.button(label).clicked() {
+                    for &i in &games {
+                        self.library.games[i].hidden = all;
                     }
+                    changed = true;
                 }
             });
         });
@@ -2415,19 +2742,22 @@ impl App {
                 let title = RichText::new(game.name()).font(self.bold(2.2));
                 ui.add(egui::Label::new(title).truncate());
                 ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| self.game_actions(ui, id, &game, 38.0));
+                ui.horizontal_wrapped(|ui| self.game_actions(ui, id, &game, false));
                 ui.add_space(16.0);
                 if self.share(id).is_some() {
                     self.download_card(ui, id);
                     ui.add_space(16.0);
                 }
+                self.account_picker(ui, &game.source);
                 self.game_facts(ui, &game);
             });
         });
         ui.add_space(margin);
     }
 
-    fn game_actions(&mut self, ui: &mut Ui, id: &str, game: &Game, height: f32) {
+    /// `menu` : clic droit, tout est à plat. Sur la page, les actions rares sont derrière « ⋯ ».
+    fn game_actions(&mut self, ui: &mut Ui, id: &str, game: &Game, menu: bool) {
+        let height = if menu { ROW_HEIGHT } else { BUTTON_HEIGHT };
         let installable = game.installable();
         let job = self.job.as_ref().filter(|j| j.id == id);
         // Pendant le téléchargement, « Pause » et « Arrêter » sont sur sa carte.
@@ -2437,7 +2767,7 @@ impl App {
             _ => j.state.clone(),
         });
         let state = working.as_deref().or(self.play_state(id));
-        let paused = self.paused.as_ref().filter(|p| p.id == id);
+        let paused = self.paused.iter().find(|p| p.id == id);
         let resume = paused.map(|p| p.task.clone());
         // En pause, la croix de la carte propose déjà d'effacer.
         let partial = self.partials.get(id).cloned();
@@ -2489,7 +2819,76 @@ impl App {
         {
             job.stop();
         }
-        if let Some(dir) = partial.filter(|_| state.is_none())
+        let busy = state.is_some();
+        if menu {
+            self.favorite_button(ui, id, game, "Favori");
+            let others = self.accounts.iter();
+            let others = others.filter(|a| game.installed && !a.current && id.starts_with(a.games));
+            let mut chosen = None;
+            for account in others {
+                let hint = format!(
+                    "{} se ferme, change de compte, puis lance le jeu.",
+                    game.source
+                );
+                let button = button(&format!("Jouer avec {}", account.name));
+                if ui.add_enabled(!busy, button).on_hover_text(hint).clicked() {
+                    chosen = Some(account.login.clone());
+                }
+            }
+            if chosen.is_some() {
+                self.play(ui.ctx(), id, chosen);
+            }
+            ui.separator();
+            self.rare_actions(ui, id, game, busy, partial);
+        } else {
+            self.favorite_button(ui, id, game, "");
+            more(ui, height, |ui| {
+                self.rare_actions(ui, id, game, busy, partial);
+            });
+        }
+    }
+
+    /// `label` vide : l'étoile seule.
+    fn favorite_button(&mut self, ui: &mut Ui, id: &str, game: &Game, label: &str) {
+        let star = if game.favorite { "★" } else { "☆" };
+        let text = format!("{star}  {label}");
+        let height = if label.is_empty() {
+            BUTTON_HEIGHT
+        } else {
+            ROW_HEIGHT
+        };
+        let button = egui::Button::new(text.trim_end().to_owned())
+            .selected(game.favorite)
+            .min_size(vec2(height, height));
+        let button = ui.add(button);
+        button.widget_info(|| {
+            egui::WidgetInfo::selected(Role::Button, true, game.favorite, "Favori")
+        });
+        let button = match label {
+            "" => button.on_hover_text("Favori"),
+            _ => button,
+        };
+        if button.clicked()
+            && let Some(game) = self.game_mut(id)
+        {
+            game.favorite = !game.favorite;
+            self.save();
+        }
+    }
+
+    /// `busy` : le jeu tourne ou s'installe. `partial` : dossier d'une installation arrêtée.
+    fn rare_actions(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        game: &Game,
+        busy: bool,
+        partial: Option<PathBuf>,
+    ) {
+        let installable = game.installable();
+        let button =
+            |label: &str| egui::Button::new(label.to_owned()).min_size(vec2(0.0, ROW_HEIGHT));
+        if let Some(dir) = partial.filter(|_| !busy)
             && ui
                 .add(button("Effacer les fichiers"))
                 .on_hover_text(
@@ -2516,7 +2915,7 @@ impl App {
         let direct = ["epic:", "steam:", "riot:", "gog:"]
             .iter()
             .any(|s| id.starts_with(s));
-        if direct && installable && state.is_none() && self.launchers.contains_key(&game.source) {
+        if direct && installable && !busy && self.launchers.contains_key(&game.source) {
             let hint = match has_epic {
                 true => "Pour les jeux EA et Ubisoft, ou si l'installation directe échoue.",
                 false => "Si l'installation directe échoue.",
@@ -2526,56 +2925,10 @@ impl App {
                 self.report(library::launch(&game.found.launch));
             }
         }
-        if game.installed {
-            let mut others = self.accounts.iter();
-            let mut chosen = None;
-            for account in others
-                .by_ref()
-                .filter(|a| !a.current && id.starts_with(a.games))
-            {
-                let label = format!("Jouer avec {}", account.name);
-                let hint = format!(
-                    "{} se ferme, change de compte, puis lance le jeu.",
-                    game.source
-                );
-                let button = ui
-                    .add_enabled(state.is_none(), button(&label))
-                    .on_hover_text(hint);
-                if button.clicked() {
-                    chosen = Some(account.login.clone());
-                }
-            }
-            if id.starts_with("riot:") {
-                let button = ui
-                    .add_enabled(state.is_none(), button("+  Autre compte Riot"))
-                    .on_hover_text(
-                        "Riot montre sa page de connexion : coche « Rester connecté ». \
-                         Le compte actuel reste enregistré. Ne clique pas sur « Se déconnecter » \
-                         dans Riot : il faudrait retaper son mot de passe.",
-                    );
-                if button.clicked() {
-                    chosen = Some(String::new());
-                }
-            }
-            if chosen.is_some() {
-                self.play(ui.ctx(), id, chosen);
-            }
-        }
-        let label = if game.favorite {
-            "★  Favori"
-        } else {
-            "☆  Favori"
-        };
-        if ui.add(button(label).selected(game.favorite)).clicked()
-            && let Some(game) = self.game_mut(id)
-        {
-            game.favorite = !game.favorite;
-            self.save();
-        }
         if !installable && ui.add(button("Ouvrir le dossier")).clicked() {
             self.report(library::open_folder(&game.found.install_dir));
         }
-        if has_epic && game.installed && state.is_none() {
+        if has_epic && game.installed && !busy {
             let app = id.trim_start_matches("epic:");
             let direct = matches!(&game.found.launch, library::Launch::Uri(u) if u.starts_with(epic::PREFIX));
             let (label, hint) = match direct {
@@ -2602,20 +2955,13 @@ impl App {
         }
         let by_us = id.strip_prefix("gog:");
         let by_us = by_us.is_some_and(|app| self.gog.iter().any(|g| g == app));
-        if by_us && game.installed && state.is_none() {
+        if by_us && game.installed && !busy {
             let update = ui.add(button("Mettre à jour"));
             if update
                 .on_hover_text("Demande à GOG s'il y a une version plus récente, et l'installe.")
                 .clicked()
             {
                 self.start_job(ui.ctx(), id, epic::Task::Update);
-            }
-        }
-        let removable = id.starts_with("epic:") || id.starts_with("steam:") || by_us;
-        if removable && game.installed {
-            let button = ui.add_enabled(state.is_none(), button("Désinstaller"));
-            if button.clicked() {
-                self.uninstall(ui.ctx(), id, game);
             }
         }
         if game.is_rom() && ui.add(button("Renommer")).clicked() {
@@ -2634,9 +2980,13 @@ impl App {
                 self.pad_game = Some(id.into());
             }
         }
+        if ui.add(button("Mes listes")).clicked() {
+            self.listing = Some((id.into(), String::new()));
+        }
         if ui.add(button("Changer la jaquette")).clicked() {
             self.choose_cover(id);
         }
+        ui.separator();
         let label = if game.hidden { "Afficher" } else { "Masquer" };
         if ui.add(button(label)).clicked()
             && let Some(game) = self.game_mut(id)
@@ -2657,11 +3007,165 @@ impl App {
                 self.removing = Some(id.into());
             }
         }
+        let removable = id.starts_with("epic:") || id.starts_with("steam:") || by_us;
+        if removable && game.installed {
+            let button = ui.add_enabled(!busy, button("Désinstaller"));
+            if button.clicked() {
+                self.uninstall(ui.ctx(), id, game);
+            }
+        }
+    }
+
+    /// Compte ouvert. Un clic montre les autres, un second y passe, sans lancer de jeu.
+    fn account_picker(&mut self, ui: &mut Ui, store: &str) {
+        const WIDTH: f32 = 320.0;
+        let games = match store {
+            "Steam" => "steam:",
+            "Riot" => "riot:",
+            _ => return,
+        };
+        if !self.launchers.contains_key(store) {
+            return;
+        }
+        let accounts = || self.accounts.iter().filter(|a| a.games == games);
+        let current = accounts().find(|a| a.current);
+        let busy = self.switching.is_some()
+            || self.job.as_ref().is_some_and(|j| j.id.starts_with(games))
+            || self
+                .playing
+                .iter()
+                .any(|p| p.id.starts_with(games) && self.play_state(&p.id).is_some());
+        let detail = match current {
+            _ if self.switches(games) => "Changement de compte…".into(),
+            Some(_) => format!("Compte {store} actuel"),
+            None => "Choisis ou ajoute un compte".into(),
+        };
+        let picker = ui.add_enabled_ui(!busy, |ui| {
+            self.account_row(ui, WIDTH, store, current, &detail, true)
+        });
+        let picker = picker
+            .inner
+            .on_hover_text(format!("Changer de compte {store}"))
+            .on_disabled_hover_text("Attends la fin du jeu ou du téléchargement en cours.");
+        let (mut chosen, mut removed) = (None, None);
+        egui::Popup::menu(&picker).show(|ui| {
+            ui.set_width(WIDTH);
+            for account in accounts() {
+                let detail = match account.current {
+                    true => "Compte actuel",
+                    false => "Un clic pour y passer",
+                };
+                if account.current {
+                    self.account_row(ui, WIDTH, store, Some(account), detail, false);
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    let room = WIDTH - 80.0;
+                    let row = self.account_row(ui, room, store, Some(account), detail, false);
+                    if row.clicked() {
+                        chosen = Some(account.login.clone());
+                    }
+                    if ui.button("Retirer").clicked() {
+                        removed = Some((account.login.clone(), account.name.clone()));
+                    }
+                });
+            }
+            let add = egui::Button::new("+  Ajouter un compte");
+            if ui.add(add.min_size(vec2(WIDTH, BUTTON_HEIGHT))).clicked() {
+                chosen = Some(String::new());
+            }
+            let hint = match store {
+                "Riot" => {
+                    "Coche « Rester connecté » à la connexion : ensuite, un clic suffit pour \
+                     y revenir. Ne clique pas sur « Se déconnecter » dans Riot : il faudrait \
+                     retaper le mot de passe."
+                }
+                _ => {
+                    "Coche « Se souvenir de moi » à la connexion : ensuite, un clic suffit pour \
+                     y revenir."
+                }
+            };
+            let hint = RichText::new(hint).size(self.theme.font_size * 0.85);
+            ui.add(egui::Label::new(hint.color(self.theme.weak())).wrap());
+        });
+        if let Some(login) = chosen {
+            self.change_account(ui.ctx(), games, login, session::switch_account);
+        }
+        if let Some((login, name)) = removed {
+            let text = format!(
+                "Retirer le compte {name} de {store} sur ce PC ?\n\nIl faudra te reconnecter pour y revenir. Le compte lui-même n'est pas supprimé."
+            );
+            let answer = rfd::MessageDialog::new()
+                .set_title("Retirer un compte")
+                .set_description(text)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer == rfd::MessageDialogResult::Yes {
+                self.change_account(ui.ctx(), games, login, session::forget_account);
+            }
+        }
+        ui.add_space(12.0);
+    }
+
+    /// Initiale, pseudo et détail. `picker` : le bouton qui ouvre la liste, avec sa flèche.
+    fn account_row(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        store: &str,
+        account: Option<&stores::Account>,
+        detail: &str,
+        picker: bool,
+    ) -> Response {
+        let (rect, row) = ui.allocate_exact_size(vec2(width, 50.0), Sense::click());
+        let name = account.map_or(format!("Compte {store}"), |a| a.name.clone());
+        row.widget_info(|| {
+            let label = format!("{name}, {detail}");
+            egui::WidgetInfo::labeled(Role::Button, ui.is_enabled(), label)
+        });
+        let active = row.hovered() || row.has_focus();
+        if picker || active {
+            let border = match active {
+                true => self.theme.accent,
+                false => self.theme.border(),
+            };
+            ui.painter().rect(
+                rect,
+                self.theme.rounding,
+                self.theme.card,
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+        }
+        let center = pos2(rect.left() + 26.0, rect.center().y);
+        let (fill, text) = match account.is_some_and(|a| a.current) {
+            true => (self.theme.accent, self.theme.on_accent()),
+            false => (self.theme.border(), self.theme.text),
+        };
+        ui.painter().circle_filled(center, 17.0, fill);
+        let initial = account.and_then(|a| a.name.chars().next()).unwrap_or('?');
+        let initial = initial.to_uppercase().to_string();
+        let middle = Align2::CENTER_CENTER;
+        ui.painter()
+            .text(center, middle, initial, self.bold(1.1), text);
+        let left = rect.left() + 54.0;
+        let room = rect.right() - left - 28.0;
+        let title = RichText::new(name).font(self.bold(1.0));
+        self.text_line(ui, pos2(left, center.y - 9.0), room, title);
+        let detail = RichText::new(detail)
+            .size(self.theme.font_size * 0.85)
+            .color(self.theme.weak());
+        self.text_line(ui, pos2(left, center.y + 10.0), room, detail);
+        if picker {
+            let at = pos2(rect.right() - 18.0, center.y);
+            chevron(ui.painter(), at, 1.0, self.theme.weak());
+        }
+        row.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     fn game_facts(&mut self, ui: &mut Ui, game: &Game) {
         let played = match game.last_played {
-            None => "Jamais depuis Gamarium".into(),
+            None => "Jamais".into(),
             Some(at) => match library::now().saturating_sub(at) / 86_400 {
                 0 => "Il y a moins de 24 h".into(),
                 1 => "Il y a 1 jour".into(),
@@ -2682,14 +3186,6 @@ impl App {
                     ui.colored_label(weak, "Plateforme");
                     ui.label(&game.source);
                     ui.end_row();
-                    let mut accounts = self.accounts.iter();
-                    if let Some(account) =
-                        accounts.find(|a| a.current && game.found.id.starts_with(a.games))
-                    {
-                        ui.colored_label(weak, "Compte actuel");
-                        ui.label(&account.name);
-                        ui.end_row();
-                    }
                     ui.colored_label(weak, "État");
                     ui.label(if game.installed {
                         "Installé"
@@ -2703,6 +3199,16 @@ impl App {
                     if let Some(minutes) = game.playtime() {
                         ui.colored_label(weak, "Temps de jeu");
                         ui.label(duration(minutes));
+                        ui.end_row();
+                    }
+                    if let Some(size) = game.size.filter(|_| game.installed) {
+                        ui.colored_label(weak, "Taille");
+                        ui.label(size_text(size));
+                        ui.end_row();
+                    }
+                    if !game.lists.is_empty() {
+                        ui.colored_label(weak, "Listes");
+                        ui.label(game.lists.join(", "));
                         ui.end_row();
                     }
                     if game.installable() {
@@ -2801,70 +3307,75 @@ impl App {
         painter.galley(pos, galley, self.theme.text);
     }
 
+    fn library_menu(&mut self, ui: &mut Ui, emulator: Option<Emulator>) {
+        let button =
+            |label: &str| egui::Button::new(label.to_owned()).min_size(vec2(0.0, ROW_HEIGHT));
+        ui.label(
+            RichText::new("TRIER PAR")
+                .font(self.bold(0.8))
+                .color(self.theme.weak()),
+        );
+        for (sort, label) in [
+            (Sort::Name, "Nom"),
+            (Sort::Recent, "Joué récemment"),
+            (Sort::Played, "Temps de jeu"),
+            (Sort::Size, "Place sur le disque"),
+            (Sort::Source, "Plateforme"),
+        ] {
+            let chosen = self.library.sort == sort;
+            if ui.add(button(label).selected(chosen)).clicked() {
+                self.library.sort = sort;
+                self.save();
+            }
+        }
+        ui.separator();
+        if let Some(emulator) = emulator {
+            let dir = &emulator.roms_dir;
+            let open = ui.add(button("Ouvrir le dossier des jeux"));
+            if open.on_hover_text(dir.display().to_string()).clicked() {
+                self.report(library::open_folder(dir));
+            }
+            if ui.add(button("Réglages de l'émulateur")).clicked() {
+                self.tuning = Some(emulator);
+            }
+            ui.separator();
+        }
+        if ui.add(button("Ajouter un jeu")).clicked() {
+            self.add_game();
+        }
+        let ready = self.scan.is_none() && self.moving.is_none();
+        if ui.add_enabled(ready, button("Actualiser")).clicked() {
+            self.start_scan(ui.ctx());
+        }
+    }
+
     fn library_page(&mut self, ui: &mut Ui, games: &[usize]) {
-        let title = match (&self.source, self.show) {
+        let title = match (&self.source, &self.show) {
             (Some(source), _) => source.clone(),
             (None, Show::All) => "Tous les jeux".into(),
             (None, Show::Hidden) => "Masqués".into(),
+            (None, Show::List(list)) => list.clone(),
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).font(self.bold(1.7)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let scanning = self.scan.is_some();
-                let label = if scanning {
-                    "Analyse…"
-                } else {
-                    "⟲  Actualiser"
-                };
+                let mut emulators = self.library.emulators.iter();
+                let emulator = emulators.find(|e| Some(&e.name) == self.source.as_ref());
+                let emulator = emulator.cloned();
+                more(ui, BUTTON_HEIGHT, |ui| self.library_menu(ui, emulator));
+                let roulette = egui::Button::new("On joue à quoi ?");
                 if ui
-                    .add_enabled(!scanning && self.moving.is_none(), egui::Button::new(label))
+                    .add(roulette.min_size(vec2(0.0, BUTTON_HEIGHT)))
                     .clicked()
                 {
-                    self.start_scan(ui.ctx());
+                    self.roulette = Some(Roulette::new(&self.library, Pool::Installed, None));
+                    self.page = Page::Roulette;
                 }
-                if ui.button("+  Ajouter un jeu").clicked() {
-                    self.add_game();
+                if self.scan.is_some() {
+                    ui.colored_label(self.theme.weak(), "Analyse…");
                 }
-                let sorts = [
-                    (Sort::Name, "Nom"),
-                    (Sort::Recent, "Joué récemment"),
-                    (Sort::Played, "Temps de jeu"),
-                    (Sort::Source, "Plateforme"),
-                ];
-                let current = sorts
-                    .iter()
-                    .find(|(s, _)| *s == self.library.sort)
-                    .map_or("", |(_, l)| l);
-                egui::ComboBox::from_id_salt("sort")
-                    .selected_text(format!("Trier : {current}"))
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for (sort, label) in sorts {
-                            let row = ui.selectable_value(&mut self.library.sort, sort, label);
-                            if row.changed() {
-                                self.save();
-                            }
-                        }
-                    });
             });
         });
-        let mut emulators = self.library.emulators.iter();
-        let emulator = emulators.find(|e| Some(&e.name) == self.source.as_ref());
-        if let Some(emulator) = emulator.cloned() {
-            ui.horizontal(|ui| {
-                let dir = &emulator.roms_dir;
-                if ui
-                    .button("Ouvrir le dossier des jeux")
-                    .on_hover_text(dir.display().to_string())
-                    .clicked()
-                {
-                    self.report(library::open_folder(dir));
-                }
-                if ui.button("Réglages de l'émulateur").clicked() {
-                    self.tuning = Some(emulator);
-                }
-            });
-        }
         ui.add_space(12.0);
 
         if games.is_empty() {
@@ -2900,6 +3411,14 @@ impl App {
                         continue;
                     }
                     for line in games.chunks(columns) {
+                        // Loin de l'écran, une ligne ne garde que sa place. Marge d'un écran : la
+                        // sélection au clavier avance vers des affiches pas encore visibles.
+                        let row = Rect::from_min_size(ui.cursor().min, vec2(available, cell.y));
+                        let near = ui.clip_rect().expand2(vec2(0.0, ui.clip_rect().height()));
+                        if !near.intersects(row) && !matches!(self.focus, Focus::Game(_)) {
+                            ui.allocate_space(row.size());
+                            continue;
+                        }
                         ui.horizontal(|ui| {
                             ui.add_space(3.0 - gap.min(3.0));
                             for &i in line {
@@ -2909,7 +3428,7 @@ impl App {
                                 card.context_menu(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.spacing_mut().button_padding.x = 10.0;
-                                    self.game_actions(ui, &id, &game, ROW_HEIGHT);
+                                    self.game_actions(ui, &id, &game, true);
                                 });
                                 if card.clicked() {
                                     // Au clavier ou à la manette, « Jouer » est déjà sélectionné.
@@ -2945,7 +3464,9 @@ impl App {
         if !visible {
             return response;
         }
-        let cover = Rect::from_min_size(rect.min, vec2(size.x, size.x * 1.5));
+        let lit = response.hovered() || response.has_focus();
+        let grow = ui.ctx().animate_bool(response.id, lit);
+        let cover = Rect::from_min_size(rect.min, vec2(size.x, size.x * 1.5)).expand(3.0 * grow);
         if let Some(share) = self.share(&game.found.id) {
             self.paint_installing(ui, cover, game, share);
             let mut strip = cover;
@@ -2970,17 +3491,14 @@ impl App {
                 );
             }
         }
-        let stroke = if response.hovered() || response.has_focus() {
-            Stroke::new(2.0, self.theme.accent)
-        } else {
-            Stroke::new(1.0, self.theme.border())
-        };
+        let color = self.theme.border().lerp_to_gamma(self.theme.accent, grow);
+        let stroke = Stroke::new(1.0 + grow, color);
         ui.painter()
             .rect_stroke(cover, self.theme.rounding, stroke, StrokeKind::Inside);
         if self.theme.noel {
             noel::snow_cap(ui.painter(), cover);
         }
-        let center = (cover.bottom() + rect.bottom()) / 2.0;
+        let center = (rect.top() + size.x * 1.5 + rect.bottom()) / 2.0;
         self.text_line(
             ui,
             pos2(rect.left() + 2.0, center),
@@ -2992,42 +3510,51 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Réglages").font(self.bold(1.7)));
-        self.section(ui, "THÈME");
-        ui.add_space(4.0);
-        self.theme_cards(ui);
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Recharger").clicked() {
-                self.load_theme(ui.ctx());
-            }
-            if ui.button("Ouvrir le dossier des thèmes").clicked() {
-                self.report(library::open_folder(&self.themes_dir()));
+            ui.set_min_height(26.0);
+            let title = RichText::new("THÈME").font(self.bold(0.8));
+            ui.label(title.color(self.theme.weak()));
+            more(ui, 26.0, |ui| {
+                if ui.button("Recharger les thèmes").clicked() {
+                    self.load_theme(ui.ctx());
+                }
+                if ui.button("Ouvrir le dossier des thèmes").clicked() {
+                    self.report(library::open_folder(&self.themes_dir()));
+                }
+            });
+        });
+        self.theme_cards(ui);
+
+        self.section(ui, "BIBLIOTHÈQUE");
+        ui.horizontal(|ui| {
+            if ui.button("Choisir les plateformes et les jeux").clicked() {
+                self.page = Page::Setup;
             }
         });
 
-        self.section(ui, "BIBLIOTHÈQUE");
-        if ui.button("Choisir les plateformes et les jeux").clicked() {
-            self.page = Page::Setup;
-        }
-        ui.horizontal(|ui| {
-            for (id, store, hint) in [
-                (
-                    "epic:",
-                    "Epic",
-                    "Ouvre la page de connexion d'Epic, pour jouer sans son launcher.",
-                ),
-                (
-                    "gog:",
-                    "GOG",
-                    "Ouvre la page de connexion de GOG, pour installer tes jeux sans GOG Galaxy.",
-                ),
-            ] {
-                let button = egui::Button::new(format!("Connecter mon compte {store}"));
-                let button = ui.add_enabled(self.job.is_none(), button);
-                if button.on_hover_text(hint).clicked() {
-                    self.start_job(ui.ctx(), id, epic::Task::Login);
+        self.section(ui, "COMPTES");
+        self.account_picker(ui, "Steam");
+        self.account_picker(ui, "Riot");
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui.menu_button("Connecter Epic ou GOG", |ui| {
+                for (id, store, hint) in [
+                    (
+                        "epic:",
+                        "Epic",
+                        "Ouvre la page de connexion d'Epic, pour jouer sans son launcher.",
+                    ),
+                    (
+                        "gog:",
+                        "GOG",
+                        "Ouvre la page de connexion de GOG, pour installer tes jeux sans GOG Galaxy.",
+                    ),
+                ] {
+                    if ui.button(store).on_hover_text(hint).clicked() {
+                        self.start_job(ui.ctx(), id, epic::Task::Login);
+                    }
                 }
-            }
+            });
         });
 
         self.section(ui, "PENDANT UNE PARTIE");
@@ -3082,13 +3609,6 @@ impl App {
                     let site = site.filter(|_| emulator.exe.as_os_str().is_empty());
                     let exe = emulator.exe.clone();
                     let row = self.emulator_row(ui, &exe, name, &detail, Some(open), |app, ui| {
-                        let hint = "Aucun fichier n'est supprimé.";
-                        if ui.button("Retirer").on_hover_text(hint).clicked() {
-                            removed = Some(i);
-                        }
-                        if !exe.as_os_str().is_empty() && ui.button("Réglages").clicked() {
-                            app.tuning = Some(emulator.clone());
-                        }
                         if let Some(site) = site
                             && ui.button("Télécharger").on_hover_text(site).clicked()
                         {
@@ -3101,6 +3621,18 @@ impl App {
                     if open {
                         ui.separator();
                         emulator_form(ui, emulator, preset.is_some(), &root);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if !exe.as_os_str().is_empty()
+                                && ui.button("Image et touches").clicked()
+                            {
+                                self.tuning = Some(emulator.clone());
+                            }
+                            let hint = "Aucun fichier n'est supprimé.";
+                            if ui.button("Retirer").on_hover_text(hint).clicked() {
+                                removed = Some(i);
+                            }
+                        });
                     }
                 });
             });
@@ -3120,8 +3652,6 @@ impl App {
             });
             if self.detection.is_some() {
                 ui.label("Recherche des émulateurs installés…");
-            } else if ui.button("⟲  Rechercher à nouveau").clicked() {
-                self.start_detection(ui.ctx());
             }
         });
         if draft != self.library.emulators {
@@ -3132,7 +3662,16 @@ impl App {
             }
             let ready = problem.is_none() && self.scan.is_none() && self.moving.is_none();
             let button = self.accent_button("Enregistrer et analyser");
-            if ui.add_enabled(ready, button).clicked() {
+            let (save, cancel) = ui
+                .horizontal(|ui| {
+                    let save = ui.add_enabled(ready, button).clicked();
+                    (save, ui.button("Annuler les changements").clicked())
+                })
+                .inner;
+            if cancel {
+                draft = self.library.emulators.clone();
+                self.open_emulator = None;
+            } else if save {
                 let dropped = self.library.dropped(&draft);
                 if dropped.is_empty() {
                     self.save_emulators(&mut draft, ui.ctx());
@@ -3261,17 +3800,58 @@ impl App {
             });
             self.open_emulator = Some(draft.len() - 1);
         }
+        ui.separator();
+        let ready = self.detection.is_none();
+        if ui
+            .add_enabled(ready, egui::Button::new("Rechercher à nouveau"))
+            .clicked()
+        {
+            self.start_detection(ui.ctx());
+        }
     }
 
     fn window_open(&self) -> bool {
         self.editing.is_some()
             || self.renaming.is_some()
+            || self.listing.is_some()
+            || self.installing.is_some()
             || self.tuning.is_some()
             || self.pad_game.is_some()
             || self.tidying.is_some()
             || self.dropping.is_some()
             || self.stopping.is_some()
             || self.job.as_ref().is_some_and(|j| j.login.is_some())
+    }
+
+    /// Faux : la fermeture demandée attend, ou le joueur a changé d'avis.
+    fn may_close(&mut self) -> bool {
+        // Steam et Riot téléchargent eux-mêmes : sans cet arrêt, ils continueraient, cachés.
+        if let Some(job) = &mut self.job
+            && job.is_download()
+            && ["steam:", "riot:"].iter().any(|s| job.id.starts_with(s))
+        {
+            if !self.closing {
+                (self.closing, job.paused) = (true, true);
+                job.stop();
+                let text = "Gamarium met le téléchargement en pause, puis se ferme.";
+                self.messages.push(text.into());
+            }
+            return false;
+        }
+        let Some(playing) = self.playing.iter().find(|p| p.started) else {
+            return true;
+        };
+        let mut games = self.library.games.iter();
+        let game = games.find(|g| g.found.id == playing.id);
+        let answer = rfd::MessageDialog::new()
+            .set_title("Fermer Gamarium")
+            .set_description(format!(
+                "{} est ouvert : son temps de jeu ne sera plus compté tant que Gamarium est fermé.\n\nFermer quand même ?",
+                game.map_or("Un jeu", |g| g.name())
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        answer == rfd::MessageDialogResult::Yes
     }
 
     /// Touches valables partout, que la manette envoie aussi.
@@ -3297,9 +3877,8 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             match &self.page {
                 Page::Game(id) => self.focus = Focus::Game(id.clone()),
-                // Des réglages non enregistrés seraient perdus.
-                Page::Downloads => {}
-                Page::Settings if self.draft == self.library.emulators => {}
+                Page::Downloads | Page::Gifts | Page::Journal | Page::Roulette | Page::Settings => {
+                }
                 _ => return,
             }
             self.page = Page::Library;
@@ -3346,10 +3925,14 @@ fn gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
     ui.painter().add(mesh);
 }
 
+fn size_text(bytes: u64) -> String {
+    downloads::size_text(bytes as f64 / 1_048_576.0)
+}
+
 fn duration(minutes: u64) -> String {
     match minutes {
         0..60 => format!("{minutes} min"),
-        _ => format!("{} h", minutes / 60),
+        _ => format!("{} h {:02}", minutes / 60, minutes % 60),
     }
 }
 
@@ -3528,12 +4111,21 @@ fn check(emulators: &[Emulator]) -> Result<(), String> {
 impl eframe::App for App {
     /// Appelé même quand la fenêtre est réduite.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.finish_scan();
+        self.finish_scan(ctx);
+        self.finish_sizes();
+        self.finish_gifts();
         self.finish_images();
         self.finish_detection();
+        self.finish_switch();
         self.finish_moving(ctx);
+        self.join_games(ctx);
         self.follow_games(ctx);
         self.follow_job(ctx);
+        if self.closing && self.job.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested()) && !self.may_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         // Fermer maintenant laisserait la bibliothèque sur les anciens chemins.
         if self.moving.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3592,6 +4184,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Une touche tenue par la manette resterait enfoncée dans Windows.
+        padkeys::follow(None);
+        thread::sleep(Duration::from_millis(20));
         if let Some(job) = &self.job {
             job.stop();
         }
@@ -3602,6 +4197,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.shortcuts(ui.ctx());
+        // Peut-être après une connexion dans Steam ou Riot.
+        if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.accounts = stores::accounts();
+            self.refresh_gifts(ui.ctx());
+        }
         self.covers.update(ui.ctx());
         self.paint_background(ui);
 
@@ -3637,45 +4237,73 @@ impl eframe::App for App {
             noel::paint(ui.ctx(), ui.available_rect_before_wrap());
         }
         let margin = if matches!(page, Page::Game(_)) { 0 } else { 24 };
+        let time = ui.input(|i| i.time);
+        if self.shown.0 != page {
+            self.shown = (page.clone(), time);
+        }
+        let fade = ((time - self.shown.1) / FADE).clamp(0.0, 1.0) as f32;
+        let fade = if noel::animations_enabled() {
+            fade
+        } else {
+            1.0
+        };
         egui::CentralPanel::no_frame()
             .frame(Frame::new().inner_margin(margin))
-            .show(ui, |ui| match &page {
-                Page::Setup => {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.setup_page(ui));
+            .show(ui, |ui| {
+                if fade < 1.0 {
+                    ui.set_opacity(fade);
+                    ui.ctx().request_repaint();
                 }
-                Page::Library => self.library_page(ui, &games),
-                Page::Game(id) => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(id)
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.game_page(ui, id));
-                    // Le second clic d'un double-clic sur l'affiche tombe ici : il lance le jeu,
-                    // et n'atteint pas les boutons qui viennent d'apparaître dessous.
-                    if ui.input(|i| i.time) < self.opened_at + DOUBLE_CLICK {
-                        let id_salt = ui.scope_id().with("double-clic");
-                        let second = ui.interact(ui.max_rect(), id_salt, Sense::click());
-                        if second.double_clicked() {
-                            self.play(ui.ctx(), id, None);
-                        }
-                        let wait = Duration::from_secs_f64(DOUBLE_CLICK);
-                        ui.ctx().request_repaint_after(wait);
+                match &page {
+                    Page::Setup => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.setup_page(ui));
                     }
-                }
-                Page::Downloads => {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.downloads_page(ui));
-                }
-                Page::Settings => {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.settings_page(ui));
+                    Page::Library => self.library_page(ui, &games),
+                    Page::Game(id) => {
+                        egui::ScrollArea::vertical()
+                            .id_salt(id)
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.game_page(ui, id));
+                        // Le second clic d'un double-clic sur l'affiche tombe ici : il lance le jeu,
+                        // et n'atteint pas les boutons qui viennent d'apparaître dessous.
+                        if ui.input(|i| i.time) < self.opened_at + DOUBLE_CLICK {
+                            let id_salt = ui.scope_id().with("double-clic");
+                            let second = ui.interact(ui.max_rect(), id_salt, Sense::click());
+                            if second.double_clicked() {
+                                self.play(ui.ctx(), id, None);
+                            }
+                            let wait = Duration::from_secs_f64(DOUBLE_CLICK);
+                            ui.ctx().request_repaint_after(wait);
+                        }
+                    }
+                    Page::Downloads => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.downloads_page(ui));
+                    }
+                    Page::Gifts => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.gifts_page(ui));
+                    }
+                    Page::Settings => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.settings_page(ui));
+                    }
+                    Page::Journal => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| self.journal_page(ui));
+                    }
+                    Page::Roulette => self.roulette_page(ui),
                 }
             });
         self.edit_window(ui.ctx());
         self.rename_window(ui.ctx());
+        self.lists_window(ui.ctx());
         self.install_window(ui.ctx());
         self.stop_window(ui.ctx());
         self.login_window(ui.ctx());
@@ -3702,6 +4330,20 @@ fn pad_width(ui: &Ui, rest: f32) -> f32 {
     let by_height = (screen.y - rest) * padview::SIZE.x / padview::SIZE.y;
     let room = by_height.max(620.0).min(screen.x - 80.0);
     room.min(padview::SIZE.x)
+}
+
+/// Bouton « ⋯ » : les actions rares restent dans son menu.
+fn more(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
+    let button = egui::Button::new("⋯").min_size(vec2(height, height));
+    let menu = egui::containers::menu::MenuButton::from_button(button);
+    let (button, _) = menu.ui(ui, |ui| {
+        ui.set_min_width(220.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().button_padding.x = 10.0;
+        ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+        add(ui);
+    });
+    button.widget_info(|| egui::WidgetInfo::labeled(Role::Button, true, "Plus d'actions"));
 }
 
 /// Petit bouton d'une liste de choix.

@@ -34,6 +34,8 @@ const GRACE: Duration = Duration::from_secs(60);
 const START_LIMIT: Duration = Duration::from_secs(30 * 60);
 const STEAM_CLOSE_LIMIT: Duration = Duration::from_secs(40);
 const RIOT_CLOSE_LIMIT: Duration = Duration::from_secs(20);
+/// Laisse au client Riot le temps de se fermer seul.
+const RIOT_HIDDEN_GRACE: Duration = Duration::from_secs(4);
 /// Un gros jeu met un moment à rendre sa mémoire, même arrêté de force.
 const QUIT_LIMIT: Duration = Duration::from_secs(5);
 /// Un jeu peut se fermer puis se rouvrir en démarrant : la partie n'est pas finie pour autant.
@@ -100,6 +102,8 @@ pub enum Event {
 /// Chronomètre d'une partie.
 struct Clock {
     launched: Instant,
+    /// Attente du jeu, tant qu'il n'est pas apparu.
+    limit: Duration,
     last: Instant,
     /// Dernière fois que le jeu a été vu.
     seen: Option<Instant>,
@@ -117,7 +121,7 @@ impl Clock {
                 self.seen = seen;
                 let (since, limit) = match seen {
                     Some(seen) => (seen, RESTART),
-                    None => (self.launched, START_LIMIT),
+                    None => (self.launched, self.limit),
                 };
                 (now.duration_since(since) >= limit).then_some(Event::Ended)
             }
@@ -138,21 +142,16 @@ pub fn play(
     let (quit, asked_to_quit) = channel();
     let found = found.clone();
     thread::spawn(move || {
-        let send = |event: Event| {
-            let woken = event.clone();
-            let sent = sender.send(event).is_ok();
-            wake(&woken);
-            sent
-        };
+        let send = |event: Event| tell(&sender, &wake, event);
         // Steam déjà ouvert par le joueur : le changement de compte ne le rend pas à fermer.
-        let switched = account.map_or(Ok(false), |login| {
-            if found.id.starts_with("riot:") {
-                switch_riot(&login)
-            } else {
-                switch_steam(&login)
-            }
-        });
-        let before = processes();
+        let switched = account.map_or(Ok(false), |login| set_account(&found.id, &login));
+        // Un émulateur déjà ouvert avant « Jouer » joue peut-être à autre chose. Le nom compte aussi :
+        // Windows redonne vite le numéro d'un programme fermé.
+        let before = match found.id.starts_with("rom:") {
+            true => processes(),
+            false => Some(HashMap::new()),
+        };
+        let ignored = found.id.starts_with("riot:") && !riot_signed_in();
         let opened = switched.and_then(|reopened| open(&found, close_launcher && !reopened));
         if let Err(e) = opened {
             send(Event::Failed(e));
@@ -162,46 +161,159 @@ pub fn play(
             return;
         }
         let Some(before) = before else { return };
-        let (names, root) = match &found.launch {
-            // Le dossier d'une ROM ne contient pas l'émulateur.
-            Launch::Exe { path, .. } if found.id.starts_with("rom:") => {
-                (HashSet::from([file_name(path)]), path)
-            }
-            _ => (programs(&found.install_dir), &found.install_dir),
-        };
-        // Un programme déjà ouvert avant « Jouer » n'est pas cette partie.
-        let game = || {
-            let mut running = processes()?;
-            running.retain(|id, name| names.contains(name) && !before.contains_key(id));
-            Some(running.into_keys().collect::<Vec<_>>())
-        };
-        let now = Instant::now();
-        let mut clock = Clock {
-            launched: now,
-            last: now,
-            seen: None,
-        };
-        loop {
-            let event = match asked_to_quit.recv_timeout(POLL) {
-                Ok(()) if quit_game(game, root) => Some(Event::Ended),
-                Ok(()) => Some(Event::Stuck),
-                Err(RecvTimeoutError::Timeout) => {
-                    game().and_then(|ids| clock.next(!ids.is_empty(), Instant::now()))
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            let Some(event) = event else { continue };
-            let ended = event == Event::Ended;
-            let sent = send(event);
-            if ended && let Some(app) = epic_app(&found.launch) {
-                epic::send_saves(app);
-            }
-            if !sent || ended {
-                return;
-            }
+        if track(&found, before, ignored, START_LIMIT, &asked_to_quit, send)
+            && let Some(app) = epic_app(&found.launch)
+        {
+            epic::send_saves(app);
         }
     });
     (receiver, quit)
+}
+
+/// Suit un jeu déjà ouvert, lancé hors de Gamarium.
+pub fn join(
+    found: &Found,
+    wake: impl Fn(&Event) + Send + 'static,
+) -> (Receiver<Event>, Sender<()>) {
+    let (sender, receiver) = channel();
+    let (quit, asked_to_quit) = channel();
+    let found = found.clone();
+    thread::spawn(move || {
+        let send = |event: Event| tell(&sender, &wake, event);
+        track(&found, HashMap::new(), false, RESTART, &asked_to_quit, send);
+    });
+    (receiver, quit)
+}
+
+/// Rend faux si Gamarium n'écoute plus.
+fn tell(sender: &Sender<Event>, wake: &impl Fn(&Event), event: Event) -> bool {
+    let sent = sender.send(event.clone()).is_ok();
+    wake(&event);
+    sent
+}
+
+/// Suit la partie jusqu'à sa fin. Rend vrai si elle est finie, faux si Gamarium n'écoute plus.
+/// `before` : programmes à ne pas compter. `ignored` : le client Riot a peut-être oublié le jeu.
+fn track(
+    found: &Found,
+    before: HashMap<u32, String>,
+    mut ignored: bool,
+    limit: Duration,
+    asked_to_quit: &Receiver<()>,
+    send: impl Fn(Event) -> bool,
+) -> bool {
+    let (names, root) = match &found.launch {
+        // Le dossier d'une ROM ne contient pas l'émulateur.
+        Launch::Exe { path, .. } if found.id.starts_with("rom:") => {
+            (HashSet::from([file_name(path)]), path)
+        }
+        // Sur le Bureau, les autres programmes ne sont pas le jeu.
+        Launch::Exe { path, .. } if library::is_shared(&found.install_dir) => {
+            (HashSet::from([file_name(path)]), path)
+        }
+        _ => (programs(&found.install_dir), &found.install_dir),
+    };
+    let real = fs::canonicalize(root).unwrap_or(root.into());
+    let game = || {
+        let mut running = processes()?;
+        running.retain(|id, name| {
+            // « launcher.exe » sert à plusieurs jeux. Un chemin caché par l'anti-triche ne prouve rien.
+            names.contains(name)
+                && before.get(id) != Some(name)
+                && program_path(*id).is_none_or(|path| path.starts_with(&real))
+        });
+        Some(running.into_keys().collect::<Vec<_>>())
+    };
+    let now = Instant::now();
+    let mut clock = Clock {
+        launched: now,
+        limit,
+        last: now,
+        seen: None,
+    };
+    loop {
+        let event = match asked_to_quit.recv_timeout(POLL) {
+            Ok(()) if quit_game(game, root) => Some(Event::Ended),
+            Ok(()) => Some(Event::Stuck),
+            Err(RecvTimeoutError::Timeout) => game().and_then(|ids| {
+                // Riot oublie le jeu demandé s'il n'était pas encore connecté : on redemande.
+                if ignored && (!ids.is_empty() || riot_signed_in()) {
+                    ignored = false;
+                    if ids.is_empty() {
+                        let _ = library::launch(&found.launch);
+                    }
+                }
+                clock.next(!ids.is_empty(), Instant::now())
+            }),
+            Err(RecvTimeoutError::Disconnected) => return false,
+        };
+        let Some(event) = event else { continue };
+        let ended = event == Event::Ended;
+        let sent = send(event);
+        if ended {
+            return true;
+        }
+        if !sent {
+            return false;
+        }
+    }
+}
+
+/// Jeux dont on guette l'ouverture : identifiant, puis dossier ou programme. `None` : déjà pris.
+static WATCHED: Mutex<Option<Vec<(String, PathBuf)>>> = Mutex::new(None);
+
+pub fn watch(games: Vec<(String, PathBuf)>) {
+    *WATCHED.lock().unwrap() = Some(games);
+}
+
+/// Annonce chaque jeu qui s'ouvre, même lancé hors de Gamarium.
+pub fn listen(wake: impl Fn() + Send + 'static) -> Receiver<String> {
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        let mut games: Vec<(String, PathBuf, HashSet<String>)> = Vec::new();
+        let mut known = HashMap::new();
+        loop {
+            if let Some(new) = WATCHED.lock().unwrap().take() {
+                let new = new.into_iter().filter_map(|(id, place)| {
+                    // Seul l'anti-triche de Riot cache le chemin de ses jeux.
+                    let hidden = id.starts_with("riot:").then(|| programs(&place));
+                    let place = fs::canonicalize(place).ok()?;
+                    Some((id, place, hidden.unwrap_or_default()))
+                });
+                games = new.collect();
+                known.clear();
+            }
+            let running = processes().unwrap_or_default();
+            for (id, name) in &running {
+                if known.get(id) == Some(name) || SHARED.contains(&name.as_str()) {
+                    continue;
+                }
+                if let Some(game) = owner(&games, name, program_path(*id).as_deref()) {
+                    if sender.send(game.into()).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+            known = running;
+            thread::sleep(POLL);
+        }
+    });
+    receiver
+}
+
+/// Jeu à qui est ce programme : celui du dossier le plus précis.
+fn owner<'a>(
+    games: &'a [(String, PathBuf, HashSet<String>)],
+    name: &str,
+    path: Option<&Path>,
+) -> Option<&'a str> {
+    let own = games.iter().filter(|(_, place, hidden)| match path {
+        Some(path) => path.starts_with(place),
+        None => hidden.contains(name),
+    });
+    own.max_by_key(|(_, place, _)| place.as_os_str().len())
+        .map(|(id, ..)| id.as_str())
 }
 
 /// Arrête le jeu de force. Rend faux s'il en reste un programme après `QUIT_LIMIT`.
@@ -274,16 +386,70 @@ pub fn steam_io(name: &str) -> Option<(u32, [u64; 3])> {
     }
 }
 
+/// Change de compte sans lancer de jeu.
+/// `login` vide : le launcher s'ouvre sur la connexion d'un autre compte.
+pub fn switch_account(games: &str, login: &str) -> Result<(), String> {
+    let was_open = set_account(games, login)?;
+    // Rendu comme le joueur l'avait laissé.
+    if !was_open && !login.is_empty() {
+        return Ok(());
+    }
+    open_launcher(games)
+}
+
+/// Oublie la connexion d'un compte qui n'est pas le compte actuel.
+pub fn forget_account(games: &str, login: &str) -> Result<(), String> {
+    if games.starts_with("riot:") {
+        let dir = stores::riot_dir().ok_or("Le client Riot est introuvable.")?;
+        return stores::forget_riot_account(&dir, login);
+    }
+    let was_open = close_idle_steam("de retirer un compte")?;
+    let forgotten = stores::forget_steam_account(login);
+    if was_open {
+        open_launcher(games)?;
+    }
+    forgotten
+}
+
+fn open_launcher(games: &str) -> Result<(), String> {
+    let store = if games.starts_with("riot:") {
+        "Riot"
+    } else {
+        "Steam"
+    };
+    let path = stores::launcher_exe(store).ok_or(format!("{store} est introuvable."))?;
+    let dir = path.parent().unwrap_or(&path).into();
+    library::launch(&Launch::Exe {
+        path,
+        args: String::new(),
+        dir,
+    })
+}
+
+/// `games` : début des identifiants des jeux du launcher. Rend vrai s'il était ouvert.
+fn set_account(games: &str, login: &str) -> Result<bool, String> {
+    if games.starts_with("riot:") {
+        switch_riot(login)
+    } else {
+        switch_steam(login)
+    }
+}
+
 /// Ferme Steam s'il est ouvert, puis choisit le compte de sa prochaine ouverture.
 /// Rend vrai si Steam était ouvert.
 fn switch_steam(login: &str) -> Result<bool, String> {
-    let open = running().is_some_and(|names| names.contains("steam.exe"));
-    if open && downloading("Steam") {
-        return Err("Steam télécharge : attends la fin avant de changer de compte.".into());
-    }
-    let was_open = close_steam("changer de compte")?;
+    let was_open = close_idle_steam("de changer de compte")?;
     stores::set_steam_account(login)?;
     Ok(was_open)
+}
+
+/// Comme `close_steam`, mais refuse pendant un téléchargement.
+fn close_idle_steam(why: &str) -> Result<bool, String> {
+    let open = running().is_some_and(|names| names.contains("steam.exe"));
+    if open && downloading("Steam") {
+        return Err(format!("Steam télécharge : attends la fin avant {why}."));
+    }
+    close_steam(why)
 }
 
 /// Ferme Steam s'il est ouvert, et attend sa fin. Rend vrai s'il l'était.
@@ -294,9 +460,7 @@ pub fn close_steam(why: &str) -> Result<bool, String> {
     let was_open = open();
     if was_open {
         if steam_game_running() {
-            return Err(format!(
-                "Un jeu Steam est ouvert : ferme-le avant de {why}."
-            ));
+            return Err(format!("Un jeu Steam est ouvert : ferme-le avant {why}."));
         }
         close("Steam", &exe, &name, false).map_err(|e| format!("Fermeture de Steam : {e}"))?;
         let asked = Instant::now();
@@ -327,19 +491,63 @@ fn switch_riot(login: &str) -> Result<bool, String> {
 /// Ferme le client Riot s'il est ouvert, et attend sa fin. Rend vrai s'il l'était.
 pub fn close_riot(dir: &Path) -> Result<bool, String> {
     let was_open = riot_open();
-    if was_open {
-        // Jamais forcé : Riot n'enregistre ses derniers jetons qu'en se fermant normalement.
-        let manual = "Quitte le client Riot (icône près de l'horloge), puis réessaie.";
-        quit_riot(dir).ok_or(manual)?;
-        let asked = Instant::now();
-        while riot_open() {
-            if asked.elapsed() > RIOT_CLOSE_LIMIT {
-                return Err(manual.into());
-            }
-            thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let mut asked = false;
+    while riot_open() {
+        if started.elapsed() > RIOT_CLOSE_LIMIT {
+            return Err("Quitte le client Riot (icône près de l'horloge), puis réessaie.".into());
         }
+        // En train de s'ouvrir, il n'écoute pas encore.
+        asked = asked || quit_riot(dir);
+        if started.elapsed() > RIOT_HIDDEN_GRACE {
+            stop_hidden_riot(dir);
+        }
+        thread::sleep(Duration::from_millis(300));
     }
     Ok(was_open)
+}
+
+/// Fenêtre fermée, Riot reste ouvert en arrière-plan et peut ignorer la demande de fermeture.
+/// Il n'est arrêté de force que là : ses jetons sont déjà enregistrés, il les relit au réveil.
+fn stop_hidden_riot(dir: &Path) {
+    let Some(root) =
+        stores::launcher_exe("Riot").and_then(|exe| fs::canonicalize(exe.parent()?).ok())
+    else {
+        return;
+    };
+    let mut running = processes().unwrap_or_default();
+    running.retain(|_, name| name.starts_with("riotclient"));
+    let services = running
+        .iter()
+        .filter(|(_, n)| *n == "riotclientservices.exe");
+    let mut services = services.map(|(id, _)| riot_log(dir, *id)).peekable();
+    if services.peek().is_some() && services.all(|log| log.is_some_and(|log| riot_hidden(&log))) {
+        for id in running.into_keys() {
+            stop(id, &root);
+        }
+    }
+}
+
+/// Journal du client Riot qui porte ce numéro de processus.
+fn riot_log(dir: &Path, id: u32) -> Option<String> {
+    let logs = fs::read_dir(dir.join("Riot Client\\Logs\\Riot Client Logs")).ok()?;
+    let end = format!("_{id}_Riot Client.log");
+    let logs = logs.flatten().map(|entry| entry.path());
+    // Le nom commence par la date : le dernier est le bon si Windows a repris un ancien numéro.
+    let log = logs.filter(|p| p.to_string_lossy().ends_with(&end)).max()?;
+    Some(String::from_utf8_lossy(&fs::read(log).ok()?).into_owned())
+}
+
+/// Le client annonce chaque changement de mode dans son journal.
+fn riot_hidden(log: &str) -> bool {
+    let mode = log.rsplit("We are now in ").next().unwrap_or_default();
+    mode.starts_with("AppBackground") && !mode.contains("AppBackground: End of MainLoop")
+}
+
+fn riot_signed_in() -> bool {
+    let answer = stores::riot_dir()
+        .and_then(|dir| riot_request(&dir, "GET", "/rso-auth/v1/authorization", ""));
+    answer.is_some_and(|(code, _)| code == 200)
 }
 
 /// Dans le doute, le client est considéré ouvert.
@@ -351,9 +559,9 @@ pub fn riot_open() -> bool {
 }
 
 /// Demande par l'adresse locale du client, la seule qui le ferme sans le couper.
-fn quit_riot(dir: &Path) -> Option<()> {
-    // Le client peut couper la connexion en se fermant : seule sa fermeture compte.
-    riot_request(dir, "POST", "/process-control/v1/process/quit", "").map(drop)
+fn quit_riot(dir: &Path) -> bool {
+    riot_request(dir, "POST", "/process-control/v1/process/quit", "")
+        .is_some_and(|(code, _)| code != 0)
 }
 
 /// Demande au client Riot ouvert. Rend le code HTTP (0 : pas de réponse) et le texte reçu.
@@ -635,6 +843,19 @@ mod tests {
     }
 
     #[test]
+    fn riot_is_stopped_only_in_background() {
+        let full = "1| ALWAYS| App:      We are now in AppFull    \n";
+        let hidden =
+            "2| ALWAYS| AppBackground:    We are now in AppBackground    \n3| PollJobs()\n";
+        let leaving = "4| ALWAYS| AppBackground: End of MainLoop.\n";
+        assert!(!riot_hidden(""));
+        assert!(!riot_hidden(full));
+        assert!(riot_hidden(&[full, hidden].concat()));
+        assert!(!riot_hidden(&[full, hidden, leaving].concat()));
+        assert!(!riot_hidden(&[full, hidden, leaving, full].concat()));
+    }
+
+    #[test]
     fn closes_only_after_the_game() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
@@ -666,6 +887,7 @@ mod tests {
         let at = |s| start + Duration::from_secs(s);
         let clock = || Clock {
             launched: start,
+            limit: START_LIMIT,
             last: start,
             seen: None,
         };
@@ -704,6 +926,60 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
 
         assert!(quit_game(game, &dir));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn a_program_belongs_to_the_closest_game() {
+        let game = |id: &str, place: &str, hidden: &[&str]| {
+            let hidden = hidden.iter().map(|n| n.to_string()).collect();
+            (id.to_string(), PathBuf::from(place), hidden)
+        };
+        let games = [
+            game("a", "C:\\Jeux", &[]),
+            game("b", "C:\\Jeux\\B", &[]),
+            game("riot:v", "C:\\Riot", &["valorant.exe"]),
+        ];
+        let owner = |name: &str, path: Option<&str>| owner(&games, name, path.map(Path::new));
+        assert_eq!(owner("x.exe", Some("C:\\Jeux\\B\\x.exe")), Some("b"));
+        assert_eq!(owner("x.exe", Some("C:\\Jeux\\Bis\\x.exe")), Some("a"));
+        assert_eq!(owner("valorant.exe", None), Some("riot:v"));
+        // Même nom, mais ailleurs : pas le jeu.
+        assert_eq!(owner("valorant.exe", Some("D:\\valorant.exe")), None);
+        assert_eq!(owner("x.exe", None), None);
+    }
+
+    /// Vrai programme ouvert hors de Gamarium : annoncé, compté, puis fini.
+    #[test]
+    fn joins_a_game_opened_elsewhere() {
+        let dir = library::test_dir("join");
+        let exe = dir.join("jeu.exe");
+        fs::copy("C:\\Windows\\System32\\ping.exe", &exe).unwrap();
+        let found = Found {
+            id: "steam:1".into(),
+            name: "Jeu".into(),
+            install_dir: dir.clone(),
+            launch: Launch::Uri(String::new()),
+            cover: None,
+            hero: None,
+            icon: None,
+            playtime: None,
+            store_played: None,
+        };
+        let mut child = Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        watch(vec![(found.id.clone(), dir)]);
+        let wait = Duration::from_secs(20);
+        assert_eq!(listen(|| ()).recv_timeout(wait).unwrap(), "steam:1");
+        let (events, quit) = join(&found, |_| ());
+        assert_eq!(events.recv_timeout(wait), Ok(Event::Started));
+        assert!(matches!(events.recv_timeout(wait), Ok(Event::Played(_))));
+        quit.send(()).unwrap();
+        assert_eq!(events.recv_timeout(wait), Ok(Event::Ended));
         assert_eq!(child.wait().unwrap().code(), Some(1));
     }
 

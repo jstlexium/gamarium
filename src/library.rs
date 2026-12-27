@@ -1,4 +1,6 @@
+use crate::banners::plain;
 use crate::emulation::is_switch_addon;
+use crate::journal::Session;
 use crate::padkeys::PadKeys;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -20,6 +22,9 @@ pub enum Launch {
         dir: PathBuf,
     },
 }
+
+/// Copie de la bibliothèque faite à chaque ouverture réussie.
+const PREVIOUS: &str = "library.precedente.json";
 
 /// Plateforme des jeux ajoutés à la main.
 pub const MANUAL: &str = "Ajoutés à la main";
@@ -65,6 +70,15 @@ pub struct Game {
     /// Secondes de jeu comptées par Gamarium.
     #[serde(default)]
     pub counted: u64,
+    /// Parties datées, pour le carnet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<Session>,
+    /// Listes choisies par le joueur : « À finir », « Entre potes ».
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
+    /// Place prise sur le disque, en octets, à la dernière mesure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     /// Touches envoyées par la manette pendant la partie. Jeux PC seulement.
     #[serde(default, skip_serializing_if = "PadKeys::is_empty")]
     pub pad_keys: PadKeys,
@@ -85,6 +99,28 @@ impl Game {
     pub fn playtime(&self) -> Option<u64> {
         let counted = Some(self.counted / 60).filter(|&m| m > 0);
         self.found.playtime.max(counted)
+    }
+
+    /// Même liste si seuls les majuscules ou les accents changent.
+    pub fn in_list(&self, list: &str) -> bool {
+        self.lists.iter().any(|l| plain(l) == plain(list))
+    }
+
+    pub fn set_list(&mut self, list: &str, on: bool) {
+        if !on {
+            self.lists.retain(|l| plain(l) != plain(list));
+        } else if !self.in_list(list) {
+            self.lists.push(list.into());
+        }
+    }
+
+    /// Où est le jeu sur le disque : son dossier, ou son seul fichier.
+    fn place(&self) -> PathBuf {
+        match &self.found.launch {
+            _ if self.is_rom() => PathBuf::from(&self.found.id["rom:".len()..]),
+            Launch::Exe { path, .. } if is_shared(&self.found.install_dir) => path.clone(),
+            _ => self.found.install_dir.clone(),
+        }
     }
 
     pub fn is_rom(&self) -> bool {
@@ -125,6 +161,7 @@ pub enum Sort {
     Name,
     Recent,
     Played,
+    Size,
     Source,
 }
 
@@ -187,6 +224,30 @@ impl Library {
                 game.found.id = new.clone();
             }
         }
+    }
+
+    /// Listes du joueur, avec le nombre de jeux affichés dans chacune.
+    pub fn lists(&self) -> Vec<(String, usize)> {
+        let mut lists: Vec<(String, usize)> = Vec::new();
+        for game in self.games.iter().filter(|g| self.shown(g)) {
+            for list in &game.lists {
+                match lists.iter_mut().find(|(l, _)| plain(l) == plain(list)) {
+                    Some((_, n)) => *n += 1,
+                    None => lists.push((list.clone(), 1)),
+                }
+            }
+        }
+        lists.sort_by_cached_key(|(l, _)| plain(l));
+        lists
+    }
+
+    /// Emplacement de chaque jeu installé, par identifiant.
+    pub fn places(&self) -> Vec<(String, PathBuf)> {
+        let games = self.games.iter().filter(|g| g.installed);
+        games
+            .map(|g| (g.found.id.clone(), g.place()))
+            .filter(|(_, place)| !place.as_os_str().is_empty())
+            .collect()
     }
 
     pub fn is_emulator(&self, source: &str) -> bool {
@@ -261,6 +322,9 @@ impl Library {
                 custom_name: None,
                 last_played: None,
                 counted: 0,
+                sessions: Vec::new(),
+                lists: Vec::new(),
+                size: None,
                 pad_keys: PadKeys::default(),
             });
         }
@@ -274,16 +338,26 @@ impl Library {
             Err(e) => return Err(format!("Lecture de {} : {e}", path.display())),
         };
         match serde_json::from_str(&text) {
-            Ok(lib) => Ok((lib, None)),
+            Ok(lib) => {
+                // Échec sans gravité : la copie d'avant reste.
+                let _ = fs::copy(path, path.with_file_name(PREVIOUS));
+                Ok((lib, None))
+            }
             Err(e) => {
                 let backup = path.with_file_name(format!("library.illisible-{}.json", now()));
                 fs::rename(path, &backup)
                     .map_err(|e| format!("Sauvegarde de {} : {e}", path.display()))?;
+                let previous = fs::read_to_string(path.with_file_name(PREVIOUS)).ok();
+                let previous = previous.and_then(|text| serde_json::from_str(&text).ok());
+                let what = match previous {
+                    Some(_) => "Celle de la dernière ouverture est reprise. ",
+                    None => "",
+                };
                 let msg = format!(
-                    "Bibliothèque illisible ({e}). Copie gardée dans {}",
+                    "Bibliothèque illisible ({e}). {what}Fichier abîmé gardé dans {}",
                     backup.display()
                 );
-                Ok((Self::default(), Some(msg)))
+                Ok((previous.unwrap_or_default(), Some(msg)))
             }
         }
     }
@@ -357,6 +431,11 @@ impl Library {
             game.favorite |= old.favorite;
             game.hidden |= old.hidden;
             game.counted += old.counted;
+            game.sessions.extend(old.sessions);
+            game.sessions.sort_by_key(|s| s.at);
+            for list in old.lists {
+                game.set_list(&list, true);
+            }
             game.last_played = game.last_played.max(old.last_played);
             game.custom_name = game.custom_name.take().or(old.custom_name);
             game.custom_cover = game.custom_cover.take().or(old.custom_cover);
@@ -413,6 +492,9 @@ impl Library {
                         custom_cover: None,
                         custom_name: None,
                         counted: 0,
+                        sessions: Vec::new(),
+                        lists: Vec::new(),
+                        size: None,
                         pad_keys: PadKeys::default(),
                     });
                 }
@@ -433,6 +515,35 @@ impl Library {
         }
         errors
     }
+}
+
+/// Dossier qui contient bien d'autres choses qu'un jeu : Bureau, Téléchargements, racine d'un disque.
+pub fn is_shared(dir: &Path) -> bool {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let (Some(home), Some(parent)) = (home, dir.parent()) else {
+        return dir.parent().is_none();
+    };
+    let cloud = parent.file_name().unwrap_or_default().to_string_lossy();
+    dir == home || parent == home || parent.parent() == Some(&home) && cloud.starts_with("OneDrive")
+}
+
+/// Octets pris par un fichier, ou par tout un dossier. Un lien vers ailleurs n'est pas suivi.
+pub fn size(place: &Path) -> Option<u64> {
+    let info = fs::metadata(place).ok()?;
+    if info.is_file() {
+        return Some(info.len());
+    }
+    let mut total = 0;
+    let mut dirs = vec![place.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+                _ => total += entry.metadata().map_or(0, |m| m.len()),
+            }
+        }
+    }
+    Some(total)
 }
 
 pub fn now() -> u64 {
@@ -648,6 +759,7 @@ mod tests {
         )]);
         for game in &mut lib.games {
             (game.favorite, game.counted, game.last_played) = (true, 60, Some(5));
+            game.sessions = vec![Session { at: 5, seconds: 60 }];
         }
         // « a » est déplacé. « b » disparaît, mais deux copies existent : on ne devine pas.
         let moved = [
@@ -660,6 +772,7 @@ mod tests {
         let a = lib.games.iter().find(|g| g.found.id == moved[0]).unwrap();
         assert!(a.installed && a.favorite);
         assert_eq!((a.counted, a.last_played), (60, Some(5)));
+        assert_eq!(a.sessions, [Session { at: 5, seconds: 60 }]);
     }
 
     #[test]
@@ -728,6 +841,35 @@ mod tests {
     }
 
     #[test]
+    fn lists_ignore_case_and_hidden_games() {
+        let mut lib = Library::default();
+        lib.apply(vec![scan("Steam", &["a", "b", "c"], &[])]);
+        lib.games[0].set_list("À finir", true);
+        lib.games[1].set_list("a FINIR", true);
+        lib.games[1].set_list("À finir", true);
+        lib.games[2].set_list("Potes", true);
+        lib.games[2].hidden = true;
+        assert_eq!(lib.lists(), [("À finir".to_string(), 2)]);
+        lib.games[1].set_list("à finir", false);
+        assert!(lib.games[1].lists.is_empty());
+    }
+
+    #[test]
+    fn sizes_and_shared_folders() {
+        let dir = test_dir("taille");
+        fs::create_dir_all(dir.join("a\\b")).unwrap();
+        fs::write(dir.join("un"), "123").unwrap();
+        fs::write(dir.join("a\\b\\deux"), "4567").unwrap();
+        assert_eq!(size(&dir), Some(7));
+        assert_eq!(size(&dir.join("un")), Some(3));
+        assert_eq!(size(&dir.join("absent")), None);
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert!(is_shared(&home.join("Desktop")) && is_shared(Path::new("D:\\")));
+        assert!(is_shared(&home.join("OneDrive\\Bureau")));
+        assert!(!is_shared(&home.join("Desktop\\Jeu")) && !is_shared(Path::new("D:\\Jeu")));
+    }
+
+    #[test]
     fn save_load_and_unreadable_file() {
         let path = test_dir("library").join("library.json");
         let mut lib = Library::default();
@@ -738,9 +880,14 @@ mod tests {
 
         fs::write(&path, "{cassé").unwrap();
         let (lib, warning) = Library::load(&path).unwrap();
-        assert!(lib.games.is_empty() && warning.is_some());
+        // La bibliothèque de la dernière ouverture revient.
+        assert!(lib.games.len() == 1 && warning.is_some());
         let kept = fs::read_dir(path.parent().unwrap()).unwrap().count();
-        assert_eq!(kept, 1);
+        assert_eq!(kept, 2);
+
+        fs::remove_file(path.with_file_name(PREVIOUS)).unwrap();
+        fs::write(&path, "{cassé").unwrap();
+        assert!(Library::load(&path).unwrap().0.games.is_empty());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

@@ -47,24 +47,31 @@ pub struct Installed {
     ready: bool,
 }
 
+/// La liste gardée, avec les jeux d'un disque débranché.
+fn recorded(home: &Path) -> io::Result<BTreeMap<String, Installed>> {
+    match fs::read(home.join("installes.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        text => Ok(serde_json::from_slice(&text?)?),
+    }
+}
+
 /// Jeux installés par Gamarium, par numéro GOG.
 pub fn installed() -> BTreeMap<String, Installed> {
-    let text = dir().and_then(|dir| fs::read(dir.join("installes.json")).ok());
-    let games = text.and_then(|t| serde_json::from_slice(&t).ok());
-    let mut games: BTreeMap<String, Installed> = games.unwrap_or_default();
+    let games = dir().and_then(|dir| recorded(&dir).ok());
+    let mut games = games.unwrap_or_default();
     games.retain(|_, game| game.dir.is_dir());
     games
 }
 
 /// `game` absent : le jeu est oublié.
-fn record(id: &str, game: Option<Installed>) -> Result<(), String> {
-    let mut games = installed();
-    match game {
-        Some(game) => games.insert(id.into(), game),
-        None => games.remove(id),
-    };
+fn record(home: &Path, id: &str, game: Option<Installed>) -> Result<(), String> {
     let save = || {
-        let file = folder().map_err(io::Error::other)?.join("installes.json");
+        let mut games = recorded(home)?;
+        match game {
+            Some(game) => games.insert(id.into(), game),
+            None => games.remove(id),
+        };
+        let file = home.join("installes.json");
         fs::write(file.with_extension("tmp"), serde_json::to_vec(&games)?)?;
         fs::rename(file.with_extension("tmp"), file)
     };
@@ -419,7 +426,7 @@ pub fn work(
                 dir: game.clone(),
                 ready: false,
             };
-            record(id, Some(entry))?;
+            record(&home, id, Some(entry))?;
             note(id).map(fs::remove_file);
             state("Composants du jeu : Windows peut demander ton accord…");
             if let Err(e) = setup(id, &game, &lang, &info, stop) {
@@ -431,7 +438,7 @@ pub fn work(
                 dir: game,
                 ready: true,
             };
-            record(id, Some(entry))?;
+            record(&home, id, Some(entry))?;
             Ok(None)
         }
         Task::Discard => {
@@ -453,7 +460,7 @@ pub fn work(
                 elevated(&[command(&own, &["/verysilent", &target])])?;
             }
             erase(&home, id, &game.dir)?;
-            record(id, None)?;
+            record(&home, id, None)?;
             Ok(None)
         }
         Task::Import(_) | Task::Release => Ok(None),
@@ -693,6 +700,24 @@ mod tests {
         ] {
             assert_eq!(page_code(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn unplugged_games_stay_recorded() {
+        let home = library::test_dir("gog_liste");
+        let game = |dir: &str| {
+            let dir = home.join(dir);
+            Some(Installed { dir, ready: true })
+        };
+        record(&home, "1", game("absent")).unwrap();
+        record(&home, "2", game("")).unwrap();
+        assert_eq!(recorded(&home).unwrap().len(), 2);
+        record(&home, "2", None).unwrap();
+        assert!(recorded(&home).unwrap().contains_key("1"));
+        // Une liste illisible n'est pas écrasée.
+        fs::write(home.join("installes.json"), "{cassé").unwrap();
+        assert!(record(&home, "3", game("")).is_err());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

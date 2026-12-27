@@ -75,9 +75,40 @@ pub fn plan(
     }
     let (mut roms, mut addons) = emulation::roms_and_addons(emulator)?;
     let mut left = Vec::new();
+    // Dossier partagé : rien ne dit de quelle console est un « .iso ». Le dossier le plus précis gagne.
+    let mine = PathBuf::from(lower(&emulator.roms_dir));
+    let sharing = all.iter().filter(|e| e.name != emulator.name);
+    let sharing: Vec<_> = sharing
+        .map(|e| (PathBuf::from(lower(&e.roms_dir)), emulation::extensions(e)))
+        .filter(|(dir, _)| dir.starts_with(&mine))
+        .collect();
+    let ext = |p: &Path| {
+        p.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    let unclear = |p: &Path| {
+        let path = PathBuf::from(lower(p));
+        let mut sharing = sharing.iter();
+        sharing.any(|(dir, types)| types.contains(&ext(p)) && path.starts_with(dir))
+    };
+    let both = |p: &Path| {
+        sharing
+            .iter()
+            .any(|(dir, types)| *dir == mine && types.contains(&ext(p)))
+    };
+    left.extend(roms.iter().filter(|p| both(p)).map(|p| {
+        format!(
+            "{} : plusieurs consoles possibles, mets-le dans le dossier de la bonne.",
+            p.file_name().unwrap_or_default().display()
+        )
+    }));
+    roms.retain(|p| !unclear(p));
+    addons.retain(|p| !unclear(p));
+    let others = all.iter().filter(|e| e.name != emulator.name);
+    let others: HashSet<String> = others.flat_map(emulation::extensions).collect();
     if root.is_dir() && !root.starts_with(&emulator.roms_dir) {
-        let others = all.iter().filter(|e| e.name != emulator.name);
-        let others: HashSet<String> = others.flat_map(emulation::extensions).collect();
         let (shared, own) = emulation::extensions(emulator)
             .into_iter()
             .partition(|e| others.contains(e));
@@ -92,6 +123,11 @@ pub fn plan(
         }
     }
     let known: HashSet<String> = roms.iter().chain(&addons).map(|p| lower(p)).collect();
+    // Jeu du même nom sur une autre console, dans le même dossier : à qui est la sauvegarde ?
+    let rival = |p: &PathBuf| {
+        let ext = p.extension().unwrap_or_default().to_string_lossy();
+        others.contains(&ext.to_lowercase()) && !known.contains(&lower(p))
+    };
     let home = |rom: &Path| match rom.parent() {
         // Déjà dans son dossier : il y reste, même renommé depuis.
         Some(dir) if dir != target && dir.starts_with(&target) => dir.to_path_buf(),
@@ -118,12 +154,23 @@ pub fn plan(
             .into_iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sav")))
             .collect();
-        let rom_of = |save: &PathBuf| roms.iter().find(|r| stem(r) == stem(save));
+        let shared = files(dir).into_iter().filter(rival);
+        let shared: HashSet<String> = shared.map(|p| stem(&p)).collect();
+        let rom_of = |save: &PathBuf| {
+            let mut roms = roms.iter().filter(|r| !shared.contains(&stem(r)));
+            roms.find(|r| stem(r) == stem(save))
+        };
         let all: Option<Vec<_>> = saves
             .iter()
             .map(|s| Some((s.clone(), home(rom_of(s)?))))
             .collect();
-        if let Some(all) = all {
+        if !dir.is_dir() {
+            // Disque débranché : vider le réglage ferait perdre ces sauvegardes de vue.
+            notes.push(format!(
+                "Les sauvegardes ne bougent pas : {} est introuvable.",
+                dir.display()
+            ));
+        } else if let Some(all) = all {
             moves.extend(all);
             melonds = Some(file.clone());
             kept.retain(|k| *k != lower(dir) || states.as_ref().is_some_and(|s| lower(s) == *k));
@@ -144,11 +191,27 @@ pub fn plan(
             let prefix = format!("{}.", stem(&part));
             // shortcut: une sauvegarde n'est reconnue qu'à côté du jeu, avec le même nom ; ailleurs
             // (cartes mémoire, réglage propre à l'émulateur), elle reste où l'émulateur la cherche.
-            family.extend(files(part.parent().unwrap_or(rom)).into_iter().filter(|p| {
+            let beside = files(part.parent().unwrap_or(rom)).into_iter().filter(|p| {
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
-                name.to_lowercase().starts_with(&prefix)
+                let name = name.to_lowercase();
+                // « Jeu.fr.sav » est à « Jeu.fr.nds », pas à « Jeu.nds ».
+                let closer = roms.iter().map(|r| format!("{}.", stem(r)));
+                let mut closer = closer.filter(|c| c.len() > prefix.len());
+                name.starts_with(&prefix)
+                    && !closer.any(|c| name.starts_with(&c))
                     && !known.contains(&lower(p))
                     && !kept.contains(&lower(p.parent().unwrap_or(p)))
+            });
+            let (rivals, saves): (Vec<_>, Vec<_>) = beside.partition(rival);
+            if rivals.is_empty() {
+                family.extend(saves);
+                continue;
+            }
+            left.extend(saves.iter().map(|p| {
+                format!(
+                    "{} : deux consoles ont un jeu de ce nom, mets-le à côté du bon.",
+                    p.file_name().unwrap_or_default().display()
+                )
             }));
         }
         let home = home(rom);
@@ -259,7 +322,7 @@ fn melonds_config(emulator: &Emulator) -> Option<(PathBuf, toml::Value)> {
 }
 
 /// Vide `SaveFilePath` : melonDS garde alors la sauvegarde à côté du jeu. Copie de l'ancien fichier
-/// dans `melonDS.toml.avant-gamarium`.
+/// dans `melonDS.toml.avant-gamarium`, sauf si `tuning` y a déjà gardé l'original.
 fn reset_melonds(file: &Path) -> io::Result<()> {
     let text = fs::read_to_string(file)?;
     let mut inside = false;
@@ -277,7 +340,10 @@ fn reset_melonds(file: &Path) -> io::Result<()> {
             }
         })
         .collect();
-    fs::copy(file, file.with_file_name("melonDS.toml.avant-gamarium"))?;
+    let before = file.with_file_name("melonDS.toml.avant-gamarium");
+    if !before.exists() {
+        fs::copy(file, before)?;
+    }
     let partial = file.with_extension("toml.tmp");
     fs::write(&partial, lines.join("\n") + "\n")?;
     fs::rename(partial, file)
@@ -462,6 +528,97 @@ mod tests {
         assert_eq!(plan.moves.len(), 1);
         assert!(plan.melonds.is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unplugged_melonds_saves_keep_their_folder() {
+        let (dir, emulator) = setup("range-absent", "melonDS", "nds", &["Noir.nds"]);
+        config(&dir, "absent");
+        let plan = plan(&emulator, &[], &dir.join("neuf"), title).unwrap();
+        assert_eq!(plan.moves.len(), 1);
+        assert!(plan.melonds.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_melonds_copy_is_kept() {
+        let (dir, _) = setup("range-copie", "melonDS", "nds", &[]);
+        let file = config(&dir, "save");
+        let copy = dir.join("emu/melonDS.toml.avant-gamarium");
+        fs::write(&copy, "origine").unwrap();
+        reset_melonds(&file).unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "origine");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_shared_by_two_consoles_stays() {
+        let files = [
+            "Zelda.nds",
+            "Zelda.gba",
+            "Zelda.sav",
+            "Noir.nds",
+            "Noir.sav",
+        ];
+        let (dir, emulator) = setup("range-dispute", "melonDS", "nds", &files);
+        let other = Emulator {
+            name: "mGBA".into(),
+            extensions: "gba".into(),
+            ..emulator.clone()
+        };
+        let all = [emulator.clone(), other];
+        let root = dir.join("neuf");
+        let plans = all.each_ref().map(|e| plan(e, &all, &root, title).unwrap());
+        for plan in &plans {
+            assert_eq!(plan.left.len(), 1);
+            run(plan).unwrap();
+        }
+        assert!(emulator.roms_dir.join("Zelda.sav").is_file());
+        assert!(root.join("DS/Zelda/Zelda.nds").is_file());
+        assert!(root.join("DS/Noir/Noir.sav").is_file());
+        assert!(console_dir(&root, "mGBA").join("Zelda/Zelda.gba").is_file());
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Même dossier fixé dans melonDS : son réglage reste, donc sa sauvegarde aussi.
+        let (dir, emulator) = setup("range-dispute-fixe", "melonDS", "nds", &files);
+        config(&dir, "");
+        let plan = plan(&emulator, &all, &dir.join("neuf"), title).unwrap();
+        assert!(plan.melonds.is_none());
+        assert!(
+            plan.moves
+                .iter()
+                .all(|(from, _)| from.extension().unwrap() == "nds")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_folder_is_left_alone() {
+        let (root, ps2) = setup("partage", "PCSX2", "iso, chd", &["A.iso", "B.chd"]);
+        let cube = Emulator {
+            name: "Dolphin".into(),
+            extensions: "iso, rvz".into(),
+            ..ps2.clone()
+        };
+        let all = [ps2.clone(), cube.clone()];
+        let moved = |e: &Emulator| {
+            let plan = plan(e, &all, &root.join("rangé"), title).unwrap();
+            let names = plan.moves.iter().map(|(from, _)| stem(from));
+            (names.collect::<Vec<_>>(), plan.left.len())
+        };
+        assert_eq!(moved(&ps2), (vec!["b".to_string()], 1));
+        assert_eq!(moved(&cube), (vec![], 1));
+    }
+
+    #[test]
+    fn save_goes_to_the_longest_name() {
+        let files = ["Jeu.gba", "Jeu.fr.gba", "Jeu.sav", "Jeu.fr.sav"];
+        let (root, emulator) = setup("prefixe", "mGBA", "gba", &files);
+        let plan = plan(&emulator, &[], &root.join("rangé"), title).unwrap();
+        for (from, to) in &plan.moves {
+            assert!(to.parent().unwrap().ends_with(title(from)), "{to:?}");
+        }
+        assert_eq!(plan.moves.len(), 4);
     }
 
     #[test]

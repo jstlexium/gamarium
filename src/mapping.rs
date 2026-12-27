@@ -720,7 +720,7 @@ impl Mapping {
             UP..=RIGHT => self.both() || place < STICKS,
             _ => {
                 (pad >= STICKS) == (place >= STICKS)
-                    || pad >= STICKS && place >= UP && place <= RIGHT
+                    || pad >= STICKS && (UP..=RIGHT).contains(&place)
             }
         }
     }
@@ -1155,9 +1155,11 @@ fn defaults(kind: Kind, controls: &[Control], text: &str, pad: bool) -> Result<S
 
 fn uses_pad(kind: Kind, text: &str) -> bool {
     match kind {
-        Azahar => {
-            azahar_value(text, "button_a").is_some_and(|v| param(&v, "engine") == Some("sdl"))
-        }
+        // Un seul suffit : n'importe quel bouton peut être vide.
+        Azahar => N3DS.iter().any(|control| {
+            let key = control.key.split('/').next().unwrap_or(control.key);
+            azahar_value(text, key).is_some_and(|v| param(&v, "engine") == Some("sdl"))
+        }),
         Ryujinx => {
             let json = ryujinx_json(text).unwrap_or_default();
             ryujinx_player(&json).is_some_and(ryujinx_pad)
@@ -1466,6 +1468,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn azahar_stays_on_the_pad_without_its_a_button() {
+        let (_, controls, text) = ALL.into_iter().find(|(k, ..)| *k == Azahar).unwrap();
+        let text = defaults(Azahar, controls, text, true).unwrap();
+        let a = controls.iter().find(|c| c.key == "button_a").unwrap();
+        let text = write(Azahar, &text, a, true, None).unwrap();
+        assert!(uses_pad(Azahar, &text));
     }
 
     #[test]

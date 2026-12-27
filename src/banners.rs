@@ -1,18 +1,25 @@
 use crate::library::{Found, Launch, Scan};
-use crate::stores::download;
+use crate::stores::{OFFLINE, download};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+/// Recherches d'affiches en même temps.
+const SEARCHES: usize = 6;
+/// Un jeu introuvable n'est plus cherché pendant une semaine.
+const RETRY: Duration = Duration::from_secs(7 * 86_400);
 
 /// Adresses de l'affiche et, si elle existe, de l'image large.
 type Urls = (String, Option<String>);
 
 /// Donne une affiche à chaque jeu dont la plateforme n'en fournit pas : celle du même jeu sur une
 /// autre plateforme, sinon celle trouvée en ligne par son nom, téléchargée une fois.
-// shortcut: un jeu introuvable est recherché à chaque scan, l'un après l'autre ; mémoriser les
-// échecs et paralléliser si de gros dossiers de ROM ralentissent l'analyse.
 pub fn fill(scans: &mut [Scan], images: &Path) {
     let games = |s: &Scan| s.games.iter().chain(&s.owned).cloned().collect::<Vec<_>>();
     let known: HashMap<String, _> = scans
@@ -20,21 +27,38 @@ pub fn fill(scans: &mut [Scan], images: &Path) {
         .flat_map(games)
         .filter_map(|g| Some((key(&g.name), (g.cover?, g.hero))))
         .collect();
+    let mut missing: HashMap<String, Vec<&mut Found>> = HashMap::new();
     for game in scans
         .iter_mut()
         .flat_map(|s| s.games.iter_mut().chain(&mut s.owned))
         .filter(|g| g.cover.is_none())
     {
-        let key = key(&game.name);
-        if key.is_empty() {
-            continue;
-        }
-        let found = known.get(&key).cloned();
-        if let Some((cover, hero)) = found.or_else(|| online(game, &key, images)) {
-            game.cover = Some(cover);
-            game.hero = game.hero.take().or(hero);
-        }
+        missing.entry(key(&game.name)).or_default().push(game);
     }
+    missing.remove("");
+    let missing = Mutex::new(missing.into_iter());
+    let offline = OFFLINE.get();
+    let work = || {
+        // Réglage propre à chaque fil.
+        OFFLINE.set(offline);
+        loop {
+            let next = missing.lock().unwrap().next();
+            let Some((key, games)) = next else { return };
+            let found = known.get(&key).cloned();
+            let found = found.or_else(|| games.iter().find_map(|g| online(g, &key, images)));
+            for game in games {
+                if let Some((cover, hero)) = found.clone() {
+                    game.cover = Some(cover);
+                    game.hero = game.hero.take().or(hero);
+                }
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..SEARCHES {
+            scope.spawn(work);
+        }
+    });
     // Sans icône : l'affiche, sinon l'icône du programme lancé.
     for game in scans.iter_mut().flat_map(|s| &mut s.games) {
         if game.icon.is_none() {
@@ -48,9 +72,15 @@ pub fn fill(scans: &mut [Scan], images: &Path) {
 
 /// Lettres et chiffres seulement : « Rocket League® » et « Rocket League » sont le même jeu.
 pub fn key(name: &str) -> String {
+    let mut key = plain(name);
+    key.retain(char::is_alphanumeric);
+    key
+}
+
+/// Minuscules sans accents, pour ranger « Écho » avant « Fable ».
+pub fn plain(name: &str) -> String {
     name.to_lowercase()
         .chars()
-        .filter(|c| c.is_alphanumeric())
         .map(|c| match c {
             'à' | 'â' | 'ä' => 'a',
             'é' | 'è' | 'ê' | 'ë' => 'e',
@@ -102,25 +132,40 @@ fn online(game: &Found, key: &str, images: &Path) -> Option<(PathBuf, Option<Pat
         let urls = rom.map(boxes).unwrap_or_default();
         urls.iter().any(|url| download(url, &cover).is_ok())
     };
+    let nothing = images.join(format!("nom_{key}_rien"));
+    if !cover.is_file() {
+        let age = fs::metadata(&nothing).and_then(|m| m.modified());
+        if age.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < RETRY)) {
+            return None;
+        }
+    }
     if !cover.is_file() && !has_box() {
         let name = &game.name;
         let json = |url: String| {
-            let path = images.join("recherche.json");
+            let path = images.join(format!("nom_{key}_recherche.json"));
             download(&url, &path).ok()?;
             let value = fs::read(&path).ok();
             let _ = fs::remove_file(&path);
             serde_json::from_slice::<Value>(&value?).ok()
         };
+        // Réponses reçues de Steam et de Wikipédia : sans elles, rien ne dit que le jeu est introuvable.
+        let (answers, broken) = (Cell::new(0), Cell::new(false));
+        let answer = |url: String| json(url).inspect(|_| answers.set(answers.get() + 1));
         let sources: [&dyn Fn() -> Option<Urls>; 3] = [
-            &|| steam(&json(steam_url(name))?, key),
+            &|| steam(&answer(steam_url(name))?, key),
             &|| epic(&json(epic_url(name))?),
-            &|| wikipedia(&json(wikipedia_url(name))?, key),
+            &|| wikipedia(&answer(wikipedia_url(name))?, key),
         ];
         let hero_url = sources.iter().find_map(|source| {
             let (cover_url, hero_url) = source()?;
-            download(&cover_url, &cover).ok()?;
-            Some(hero_url)
-        })?;
+            let saved = download(&cover_url, &cover);
+            broken.set(broken.get() || saved.is_err());
+            saved.ok().map(|()| hero_url)
+        });
+        if hero_url.is_none() && answers.get() == 2 && !broken.get() {
+            let _ = fs::write(&nothing, "");
+        }
+        let hero_url = hero_url?;
         if let Some(url) = hero_url {
             let _ = download(&url, &hero);
         }
@@ -277,6 +322,7 @@ mod tests {
         head[0x4150..0x415A].copy_from_slice(b"CTR-P-ECLA");
         let ctr = Some(("3ds", "ECLA".to_string()));
         assert_eq!(product(Path::new("a.3ds"), &head), ctr);
+        assert!(plain("Écho") < plain("Fable"));
         assert_eq!(
             key("Pokémon Legends: Arceus"),
             key("Pokemon Legends Arceus")
@@ -309,6 +355,15 @@ mod tests {
         assert_eq!(wiki(page("Control (video game)", 600)), None);
         assert_eq!(wiki(page("Control 2", 200)), None);
         assert!(epic_url("Tom Clancy's The Division® 2").ends_with("/tom-clancys-the-division-2"));
+    }
+
+    #[test]
+    fn a_missing_game_is_not_searched_again() {
+        let dir = test_dir("introuvable");
+        fs::write(dir.join("nom_inconnu_rien"), "").unwrap();
+        assert_eq!(online(&game("Inconnu", None), "inconnu", &dir), None);
+        fs::write(dir.join("nom_inconnu_affiche"), "").unwrap();
+        assert!(online(&game("Inconnu", None), "inconnu", &dir).is_some());
     }
 
     /// Réseau : `cargo test -- --ignored`

@@ -286,10 +286,16 @@ pub fn roms_in(
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let (mut found, mut addons) = (Vec::new(), Vec::new());
     let mut cited = HashSet::new();
+    let top = dir;
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let error = |e: std::io::Error| format!("{} : {e}", dir.display());
-        for entry in fs::read_dir(&dir).map_err(error)? {
+        let entries = match fs::read_dir(&dir) {
+            // Dossier protégé par Windows, comme « System Volume Information ».
+            Err(e) if dir != top && e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            entries => entries.map_err(error)?,
+        };
+        for entry in entries {
             let entry = entry.map_err(error)?;
             let path = entry.path();
             if entry.file_type().map_err(error)?.is_dir() {
